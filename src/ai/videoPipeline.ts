@@ -1,0 +1,481 @@
+import {
+  putCrops,
+  putEvents,
+  putTrajectories,
+  saveSession,
+} from '../storage/db'
+import type {
+  CountEvent,
+  FingerprintExemplar,
+  InferenceBackend,
+  LocalCropRecord,
+  SurveySession,
+  TrackOverlayBox,
+  TrajectoryFrameSample,
+} from '../types/survey'
+
+export interface PipelineProgress {
+  clipIndex: number
+  clipTotal: number
+  clipTimeSec: number
+  stitchedTimeSec: number
+  totalDurationSec: number
+  percent: number
+  processingFps: number
+  etaSec: number
+  overlayBoxes: TrackOverlayBox[]
+}
+
+export interface ModelLoadProgress {
+  model: string
+  loaded: number
+  total: number
+  stage: 'downloading' | 'initializing'
+}
+
+export interface PipelineCallbacks {
+  onModelProgress?: (p: ModelLoadProgress) => void
+  onModelsReady?: (info: { backend: InferenceBackend; yoloVariant: string }) => void
+  onFrameProgress?: (p: PipelineProgress) => void
+  onNewEvents?: (events: CountEvent[], crops: LocalCropRecord[]) => void
+  onCheckpoint?: (session: SurveySession) => void
+  onComplete?: (session: SurveySession) => void
+  onError?: (message: string) => void
+}
+
+function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
+  if (video.readyState >= 1) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const onMeta = () => {
+      cleanup()
+      resolve()
+    }
+    const onErr = () => {
+      cleanup()
+      reject(new Error('無法讀取影片中繼資料，請確認檔案為瀏覽器支援的 MP4 / MOV / WebM 格式'))
+    }
+    const cleanup = () => {
+      video.removeEventListener('loadedmetadata', onMeta)
+      video.removeEventListener('error', onErr)
+    }
+    video.addEventListener('loadedmetadata', onMeta)
+    video.addEventListener('error', onErr)
+  })
+}
+
+function seekVideo(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const clamped = Math.max(0, Math.min(targetSec, Math.max(0, video.duration - 0.02)))
+    if (Math.abs(video.currentTime - clamped) < 0.005 && video.readyState >= 2) {
+      resolve()
+      return
+    }
+    const onSeeked = () => {
+      cleanup()
+      resolve()
+    }
+    const onErr = () => {
+      cleanup()
+      reject(new Error(`影片跳轉失敗 (${clamped.toFixed(2)}s)`))
+    }
+    const timer = window.setTimeout(() => {
+      cleanup()
+      resolve()
+    }, 4000)
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('error', onErr)
+    }
+    video.addEventListener('seeked', onSeeked)
+    video.addEventListener('error', onErr)
+    video.currentTime = clamped
+  })
+}
+
+export async function readVideoMeta(file: File): Promise<{
+  durationSec: number
+  width: number
+  height: number
+}> {
+  const url = URL.createObjectURL(file)
+  const video = document.createElement('video')
+  video.muted = true
+  video.playsInline = true
+  video.preload = 'metadata'
+  video.src = url
+  try {
+    await waitForVideoMetadata(video)
+    return {
+      durationSec: Number.isFinite(video.duration) ? video.duration : 0,
+      width: video.videoWidth || 1280,
+      height: video.videoHeight || 720,
+    }
+  } finally {
+    video.src = ''
+    URL.revokeObjectURL(url)
+  }
+}
+
+export class VideoAnalysisRunner {
+  private worker: Worker | null = null
+  private paused = false
+  private stopped = false
+  private wakeLock: WakeLockSentinel | null = null
+  private pendingFrameResolve: ((res: {
+    overlayBoxes: TrackOverlayBox[]
+    newEvents: CountEvent[]
+    newCrops: LocalCropRecord[]
+  }) => void) | null = null
+  private pendingFrameReject: ((err: Error) => void) | null = null
+
+  private ensureWorker(callbacks: PipelineCallbacks): Worker {
+    if (this.worker) return this.worker
+    const worker = new Worker(new URL('./aiWorker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = (ev: MessageEvent<{ type: string; payload?: unknown }>) => {
+      const { type, payload } = ev.data
+      if (type === 'MODEL_PROGRESS') {
+        callbacks.onModelProgress?.(payload as ModelLoadProgress)
+      } else if (type === 'MODELS_READY') {
+        callbacks.onModelsReady?.(payload as { backend: InferenceBackend; yoloVariant: string })
+      } else if (type === 'FRAME_RESULT') {
+        const res = payload as {
+          overlayBoxes: TrackOverlayBox[]
+          newEvents: CountEvent[]
+          newCrops: LocalCropRecord[]
+        }
+        this.pendingFrameResolve?.(res)
+        this.pendingFrameResolve = null
+        this.pendingFrameReject = null
+      } else if (type === 'ERROR') {
+        const msg = (payload as { message?: string })?.message || 'Worker unknown error'
+        this.pendingFrameReject?.(new Error(msg))
+        this.pendingFrameResolve = null
+        this.pendingFrameReject = null
+        callbacks.onError?.(msg)
+      }
+    }
+    worker.onerror = (err) => {
+      const msg = err.message || 'AI Worker 發生異常錯誤'
+      this.pendingFrameReject?.(new Error(msg))
+      this.pendingFrameResolve = null
+      this.pendingFrameReject = null
+      callbacks.onError?.(msg)
+    }
+    this.worker = worker
+    return worker
+  }
+
+  async initModels(
+    session: SurveySession,
+    bank: FingerprintExemplar[],
+    callbacks: PipelineCallbacks,
+  ): Promise<{ backend: InferenceBackend; yoloVariant: string }> {
+    const worker = this.ensureWorker(callbacks)
+    const baseUrl = new URL('./', window.location.href).href
+    return new Promise((resolve, reject) => {
+      const prevHandler = worker.onmessage
+      worker.onmessage = (ev: MessageEvent<{ type: string; payload?: unknown }>) => {
+        prevHandler?.call(worker, ev)
+        if (ev.data.type === 'MODELS_READY') {
+          worker.onmessage = prevHandler
+          resolve(ev.data.payload as { backend: InferenceBackend; yoloVariant: string })
+        } else if (ev.data.type === 'ERROR') {
+          worker.onmessage = prevHandler
+          reject(new Error((ev.data.payload as { message?: string })?.message || 'Model load failed'))
+        }
+      }
+      worker.postMessage({
+        type: 'INIT_MODELS',
+        payload: {
+          baseUrl,
+          yoloVariant: session.yoloVariant,
+          yoloConfThreshold: session.yoloConfThreshold,
+          confidenceThreshold: session.confidenceThreshold,
+          lines: session.lines,
+          wholeFrameFallback: session.wholeFrameFallback,
+          bank,
+        },
+      })
+    })
+  }
+
+  pause() {
+    this.paused = true
+  }
+
+  resume() {
+    this.paused = false
+  }
+
+  stop() {
+    this.stopped = true
+    this.paused = false
+  }
+
+  dispose() {
+    this.stop()
+    this.releaseWakeLock()
+    this.worker?.terminate()
+    this.worker = null
+  }
+
+  private async requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) {
+        this.wakeLock = await navigator.wakeLock.request('screen')
+      }
+    } catch {
+      // Ignore if unsupported or denied
+    }
+  }
+
+  private async releaseWakeLock() {
+    try {
+      await this.wakeLock?.release()
+    } catch {
+      // Ignore
+    }
+    this.wakeLock = null
+  }
+
+  private processFrameInWorker(
+    worker: Worker,
+    bitmap: ImageBitmap,
+    clipIndex: number,
+    clipTimeSec: number,
+    stitchedTimeSec: number,
+    realTimestampMs: number,
+    frameIndex: number,
+  ): Promise<{
+    overlayBoxes: TrackOverlayBox[]
+    newEvents: CountEvent[]
+    newCrops: LocalCropRecord[]
+  }> {
+    return new Promise((resolve, reject) => {
+      this.pendingFrameResolve = resolve
+      this.pendingFrameReject = reject
+      worker.postMessage(
+        {
+          type: 'PROCESS_FRAME',
+          payload: {
+            bitmap,
+            clipIndex,
+            clipTimeSec,
+            stitchedTimeSec,
+            realTimestampMs,
+            frameIndex,
+          },
+        },
+        [bitmap],
+      )
+    })
+  }
+
+  async run(params: {
+    session: SurveySession
+    clipFiles: Map<string, File>
+    bank: FingerprintExemplar[]
+    resumeFromCheckpoint?: boolean
+    previewCanvas?: HTMLCanvasElement | null
+    callbacks: PipelineCallbacks
+  }): Promise<SurveySession> {
+    const { session, clipFiles, bank, resumeFromCheckpoint, previewCanvas, callbacks } = params
+    this.paused = false
+    this.stopped = false
+
+    await this.requestWakeLock()
+
+    try {
+      const worker = this.ensureWorker(callbacks)
+      await this.initModels(session, bank, callbacks)
+
+      const startClipIdx = resumeFromCheckpoint && session.checkpoint ? session.checkpoint.clipIndex : 0
+      const startTimeInClip = resumeFromCheckpoint && session.checkpoint ? session.checkpoint.videoTimeSec : 0
+      let processedFrames = resumeFromCheckpoint && session.checkpoint ? session.checkpoint.processedFrames : 0
+
+      worker.postMessage({
+        type: 'START_SESSION',
+        payload: {
+          sessionId: session.id,
+          lines: session.lines,
+          wholeFrameFallback: session.wholeFrameFallback,
+          yoloConfThreshold: session.yoloConfThreshold,
+          confidenceThreshold: session.confidenceThreshold,
+          bank,
+          startTrackId: processedFrames + 1,
+        },
+      })
+
+      const totalDurationSec = session.clips.reduce((acc, c) => acc + c.durationSec, 0)
+      const stepSec = 1 / session.sampleFps
+      const startedWallMs = performance.now()
+      let framesThisRun = 0
+      let lastCheckpointSec = -1
+      let pendingTrajectories: TrajectoryFrameSample[] = []
+      let currentSession: SurveySession = {
+        ...session,
+        status: 'running',
+        updatedAt: Date.now(),
+      }
+      await saveSession(currentSession)
+
+      const hiddenVideo = document.createElement('video')
+      hiddenVideo.muted = true
+      hiddenVideo.playsInline = true
+      hiddenVideo.preload = 'auto'
+
+      for (let clipIdx = startClipIdx; clipIdx < currentSession.clips.length; clipIdx++) {
+        if (this.stopped) break
+        const clipMeta = currentSession.clips[clipIdx]
+        const file = clipFiles.get(clipMeta.id)
+        if (!file) {
+          throw new Error(`找不到影片檔案「${clipMeta.name}」，請先重新掛載本機檔案`)
+        }
+
+        const clipUrl = URL.createObjectURL(file)
+        hiddenVideo.src = clipUrl
+        try {
+          await waitForVideoMetadata(hiddenVideo)
+          const clipDur = Number.isFinite(hiddenVideo.duration)
+            ? hiddenVideo.duration
+            : clipMeta.durationSec
+          let t = clipIdx === startClipIdx ? startTimeInClip : 0
+
+          while (t < clipDur - 0.01) {
+            if (this.stopped) break
+            while (this.paused && !this.stopped) {
+              if (currentSession.status !== 'paused') {
+                currentSession = {
+                  ...currentSession,
+                  status: 'paused',
+                  checkpoint: {
+                    clipIndex: clipIdx,
+                    videoTimeSec: t,
+                    processedFrames,
+                    savedAt: Date.now(),
+                  },
+                  updatedAt: Date.now(),
+                }
+                await saveSession(currentSession)
+                callbacks.onCheckpoint?.(currentSession)
+              }
+              await new Promise((r) => setTimeout(r, 200))
+            }
+            if (this.stopped) break
+
+            await seekVideo(hiddenVideo, t)
+            if (previewCanvas) {
+              const pctx = previewCanvas.getContext('2d')
+              if (pctx) {
+                if (previewCanvas.width !== hiddenVideo.videoWidth || previewCanvas.height !== hiddenVideo.videoHeight) {
+                  previewCanvas.width = hiddenVideo.videoWidth || 1280
+                  previewCanvas.height = hiddenVideo.videoHeight || 720
+                }
+                pctx.drawImage(hiddenVideo, 0, 0, previewCanvas.width, previewCanvas.height)
+              }
+            }
+            const bitmap = await createImageBitmap(hiddenVideo)
+            const stitchedTimeSec = clipMeta.offsetSec + t
+            const realTimestampMs = currentSession.startTimeMs + Math.round(stitchedTimeSec * 1000)
+
+            const res = await this.processFrameInWorker(
+              worker,
+              bitmap,
+              clipIdx,
+              t,
+              stitchedTimeSec,
+              realTimestampMs,
+              processedFrames,
+            )
+
+            processedFrames++
+            framesThisRun++
+
+            if (res.newEvents.length > 0) {
+              await putEvents(res.newEvents)
+              if (res.newCrops.length > 0) {
+                await putCrops(res.newCrops)
+              }
+              callbacks.onNewEvents?.(res.newEvents, res.newCrops)
+            }
+
+            // Store trajectory overlays at ~5 Hz for smooth replay
+            pendingTrajectories.push({
+              id: `${currentSession.id}_${clipIdx}_${Math.round(t * 10)}`,
+              sessionId: currentSession.id,
+              clipIndex: clipIdx,
+              clipTimeSec: Number(t.toFixed(2)),
+              boxes: res.overlayBoxes,
+            })
+            if (pendingTrajectories.length >= 25) {
+              await putTrajectories(pendingTrajectories)
+              pendingTrajectories = []
+            }
+
+            const elapsedSec = Math.max(0.1, (performance.now() - startedWallMs) / 1000)
+            const processingFps = framesThisRun / elapsedSec
+            const remainingVideoSec = Math.max(0, totalDurationSec - stitchedTimeSec)
+            const remainingFrames = remainingVideoSec * currentSession.sampleFps
+            const etaSec = processingFps > 0.1 ? remainingFrames / processingFps : 0
+
+            callbacks.onFrameProgress?.({
+              clipIndex: clipIdx,
+              clipTotal: currentSession.clips.length,
+              clipTimeSec: t,
+              stitchedTimeSec,
+              totalDurationSec,
+              percent:
+                totalDurationSec > 0
+                  ? Math.min(100, (stitchedTimeSec / totalDurationSec) * 100)
+                  : 0,
+              processingFps,
+              etaSec,
+              overlayBoxes: res.overlayBoxes,
+            })
+
+            // Periodic checkpoint every 20s of stitched video
+            if (Math.floor(stitchedTimeSec / 20) > lastCheckpointSec) {
+              lastCheckpointSec = Math.floor(stitchedTimeSec / 20)
+              currentSession = {
+                ...currentSession,
+                status: 'running',
+                checkpoint: {
+                  clipIndex: clipIdx,
+                  videoTimeSec: t,
+                  processedFrames,
+                  savedAt: Date.now(),
+                },
+                updatedAt: Date.now(),
+              }
+              await saveSession(currentSession)
+              callbacks.onCheckpoint?.(currentSession)
+            }
+
+            t += stepSec
+          }
+        } finally {
+          hiddenVideo.src = ''
+          URL.revokeObjectURL(clipUrl)
+        }
+      }
+
+      if (pendingTrajectories.length > 0) {
+        await putTrajectories(pendingTrajectories)
+        pendingTrajectories = []
+      }
+
+      currentSession = {
+        ...currentSession,
+        status: this.stopped ? 'paused' : 'completed',
+        checkpoint: this.stopped ? currentSession.checkpoint : undefined,
+        updatedAt: Date.now(),
+      }
+      await saveSession(currentSession)
+      callbacks.onComplete?.(currentSession)
+      return currentSession
+    } finally {
+      await this.releaseWakeLock()
+    }
+  }
+}

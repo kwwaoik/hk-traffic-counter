@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "bankName": "HK Traffic Vision — 團隊預設車種指紋庫 (空白起步範本)",
+  "updatedAt": "2026-12-17T00:00:00.000Z",
+  "encoder": "siglip2-base-patch16-224",
+  "embeddingDim": 768,
+  "exemplars": []
+}

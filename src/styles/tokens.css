@@ -1,0 +1,42 @@
+:root {
+  /* Daylight Precision Engineering Surfaces */
+  --bg-canvas: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f0f2f6;
+  --bg-hover: #eaeef4;
+
+  /* Borders */
+  --border-hairline: #e2e6ee;
+  --border-strong: #cbd2df;
+
+  /* Ink */
+  --ink-primary: #141923;
+  --ink-secondary: #525c6d;
+  --ink-muted: #8a94a6;
+
+  /* Brand & Semantic Accents */
+  --navy-primary: #1b365d;
+  --navy-hover: #142947;
+  --navy-tint: #ebf0f7;
+
+  --amber-peak: #d97706;
+  --amber-ink: #92400e;
+  --amber-tint: #fef3c7;
+
+  --emerald-ok: #0f766e;
+  --emerald-tint: #ccfbf1;
+
+  --red-alert: #c83e37;
+  --red-tint: #fee2e2;
+
+  /* Typography */
+  --font-sans: 'Inter', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, 'PingFang HK', 'Microsoft JhengHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Elevation & Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --shadow-card: 0 1px 2px rgba(20, 25, 35, 0.04), 0 4px 12px rgba(20, 25, 35, 0.03);
+  --shadow-modal: 0 18px 42px rgba(15, 23, 42, 0.16);
+}
