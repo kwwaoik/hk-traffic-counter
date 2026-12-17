@@ -52,10 +52,13 @@ export interface SurveySession {
   clips: VideoClipMeta[]
   lines: DetectionLine[]
   wholeFrameFallback: boolean
-  sampleFps: 5 | 8 | 12 | 15
+  sampleFps: 3 | 5 | 8 | 12 | 15
   yoloVariant: YoloModelVariant
   confidenceThreshold: number
   yoloConfThreshold: number
+  stabilizeCamera?: boolean
+  hideLivePreview?: boolean
+  coarseOnlyFastMode?: boolean
   pcuFactors: Record<HkClassId, number>
   status: 'draft' | 'running' | 'paused' | 'completed'
   checkpoint?: SessionCheckpoint
@@ -130,12 +133,19 @@ export interface TrackOverlayBox {
   countedLines: string[]
 }
 
+export interface CameraOffsetSample {
+  dx: number
+  dy: number
+  confidence: number
+}
+
 export interface TrajectoryFrameSample {
   id: string // `${sessionId}_${clipIndex}_${Math.round(clipTimeSec * 10)}`
   sessionId: string
   clipIndex: number
   clipTimeSec: number
   boxes: TrackOverlayBox[]
+  cameraOffset?: CameraOffsetSample
 }
 
 export interface FingerprintExemplar {

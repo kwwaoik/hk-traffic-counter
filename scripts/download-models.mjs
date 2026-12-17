@@ -19,11 +19,11 @@ const MODELS = [
     minBytes: 15_000_000,
   },
   {
-    name: 'siglip2_vision.onnx',
+    name: 'siglip2_p32_vision.onnx',
     url:
       process.env.SIGLIP_MODEL_URL ||
-      'https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_q4.onnx',
-    minBytes: 25_000_000,
+      'https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX/resolve/main/onnx/vision_model_int8.onnx',
+    minBytes: 70_000_000,
   },
 ]
 

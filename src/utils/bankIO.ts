@@ -2,6 +2,8 @@ import { cosineSimilarity, l2Normalize } from '../ai/classifier'
 import type { FingerprintBankFile, FingerprintExemplar } from '../types/survey'
 import { HK_CLASS_MAP, type HkClassId } from '../types/taxonomy'
 
+export const CURRENT_BANK_ENCODER = 'siglip2-base-patch32-256'
+
 export function buildBankExportPayload(
   exemplars: FingerprintExemplar[],
   bankName = 'HK Traffic Vision 團隊指紋庫',
@@ -20,7 +22,7 @@ export function buildBankExportPayload(
     version: 1,
     bankName,
     updatedAt: new Date().toISOString(),
-    encoder: 'siglip2-base-patch16-224',
+    encoder: CURRENT_BANK_ENCODER,
     embeddingDim: 768,
     exemplars: cleanExemplars,
   }
@@ -37,6 +39,15 @@ export function parseBankJson(rawText: string): FingerprintBankFile {
   const data = JSON.parse(rawText) as Partial<FingerprintBankFile>
   if (!data || data.version !== 1 || !Array.isArray(data.exemplars)) {
     throw new Error('無效的指紋庫檔案格式（需要 version: 1 的 .hkbank.json）')
+  }
+  if (
+    data.encoder &&
+    data.encoder !== CURRENT_BANK_ENCODER &&
+    data.exemplars.length > 0
+  ) {
+    throw new Error(
+      `此指紋庫來自舊版視覺模型 (${data.encoder})，與新版 (${CURRENT_BANK_ENCODER}) 向量空間不相容，請勿混用以免降低準確度。`,
+    )
   }
   const validExemplars: FingerprintExemplar[] = []
   for (const item of data.exemplars) {
@@ -62,7 +73,7 @@ export function parseBankJson(rawText: string): FingerprintBankFile {
     version: 1,
     bankName: data.bankName || 'Imported Team Bank',
     updatedAt: data.updatedAt || new Date().toISOString(),
-    encoder: data.encoder || 'siglip2-base-patch16-224',
+    encoder: data.encoder || CURRENT_BANK_ENCODER,
     embeddingDim: data.embeddingDim || 768,
     exemplars: validExemplars,
   }

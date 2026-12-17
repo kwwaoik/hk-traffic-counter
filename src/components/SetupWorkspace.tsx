@@ -370,13 +370,14 @@ export function SetupWorkspace({
                 onChange={(e) =>
                   onUpdateSession({
                     ...session,
-                    sampleFps: Number(e.target.value) as 5 | 8 | 12 | 15,
+                    sampleFps: Number(e.target.value) as 3 | 5 | 8 | 12 | 15,
                   })
                 }
               >
-                <option value={5}>5 FPS ({lang === 'zh-HK' ? '長片文書機省時' : 'Fast / Long Video'})</option>
-                <option value={8}>8 FPS ({lang === 'zh-HK' ? '推薦平衡' : 'Recommended'})</option>
-                <option value={12}>12 FPS ({lang === 'zh-HK' ? '高流暢度' : 'Smooth'})</option>
+                <option value={3}>3 FPS ({lang === 'zh-HK' ? '2 小時超長片極速省時' : 'Ultra-Fast / 2hr+'})</option>
+                <option value={5}>5 FPS ({lang === 'zh-HK' ? '文書機推薦平衡' : 'Office PC Recommended'})</option>
+                <option value={8}>8 FPS ({lang === 'zh-HK' ? '標準流暢' : 'Standard Smooth'})</option>
+                <option value={12}>12 FPS ({lang === 'zh-HK' ? '高流暢度' : 'High FPS'})</option>
                 <option value={15}>15 FPS ({lang === 'zh-HK' ? '極細車流' : 'Max Detail'})</option>
               </select>
             </div>
@@ -396,6 +397,53 @@ export function SetupWorkspace({
                   onUpdateSession({ ...session, confidenceThreshold: Number(e.target.value) })
                 }
               />
+            </div>
+
+            <div className="field field-full" style={{ gap: 8, marginTop: 4 }}>
+              <label
+                htmlFor="chk-stabilize-camera"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer' }}
+              >
+                <input
+                  id="chk-stabilize-camera"
+                  type="checkbox"
+                  checked={session.stabilizeCamera ?? true}
+                  onChange={(e) =>
+                    onUpdateSession({ ...session, stabilizeCamera: e.target.checked })
+                  }
+                />
+                {t(lang, 'stabilizeCameraLabel')}
+              </label>
+
+              <label
+                htmlFor="chk-hide-preview"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer' }}
+              >
+                <input
+                  id="chk-hide-preview"
+                  type="checkbox"
+                  checked={session.hideLivePreview ?? false}
+                  onChange={(e) =>
+                    onUpdateSession({ ...session, hideLivePreview: e.target.checked })
+                  }
+                />
+                {t(lang, 'hideLivePreviewLabel')}
+              </label>
+
+              <label
+                htmlFor="chk-coarse-only"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer' }}
+              >
+                <input
+                  id="chk-coarse-only"
+                  type="checkbox"
+                  checked={session.coarseOnlyFastMode ?? false}
+                  onChange={(e) =>
+                    onUpdateSession({ ...session, coarseOnlyFastMode: e.target.checked })
+                  }
+                />
+                {t(lang, 'coarseOnlyFastModeLabel')}
+              </label>
             </div>
           </div>
 

@@ -237,10 +237,11 @@ export async function createDemoSurveySession(): Promise<{
     ],
     lines,
     wholeFrameFallback: false,
-    sampleFps: 8,
+    sampleFps: 5,
     yoloVariant: 'yolov10n',
     confidenceThreshold: 0.62,
     yoloConfThreshold: 0.28,
+    stabilizeCamera: true,
     pcuFactors: { ...DEFAULT_PCU_FACTORS },
     status: 'completed',
     isDemo: true,
@@ -446,7 +447,7 @@ export async function createDemoSurveySession(): Promise<{
       const evId = `demo_uncertain_${seq++}`
       const cropId = `demo_crop_${evId}`
       const line = lines[i % 2]
-      const emb = makeClusterableEmbedding(batch.initialGuess, batch.bias, rand, 0.05)
+      const emb = makeClusterableEmbedding(batch.initialGuess, batch.bias, rand, 0.015)
 
       events.push({
         id: evId,

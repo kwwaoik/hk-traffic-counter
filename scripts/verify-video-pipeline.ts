@@ -8,6 +8,12 @@ import sharp from 'sharp'
 import { ByteTracker, type RawDetection } from '../src/ai/bytetrack.ts'
 import { classifyWithHybridEngine, l2Normalize } from '../src/ai/classifier.ts'
 import { checkLineCrossing } from '../src/ai/geometry.ts'
+import {
+  CameraStabilizer,
+  STAB_H,
+  STAB_W,
+  computeEdgeMapFromRgba,
+} from '../src/ai/stabilizer.ts'
 import type { DetectionLine } from '../src/types/survey.ts'
 import { COCO_TRAFFIC_ID_MAP } from '../src/types/taxonomy.ts'
 
@@ -28,7 +34,7 @@ function rgbToNchwYolo(rgbBuf: Buffer, size = 640): Float32Array {
   return out
 }
 
-function rgbToNchwSiglip(rgbBuf: Buffer, size = 224): Float32Array {
+function rgbToNchwSiglip(rgbBuf: Buffer, size = 256): Float32Array {
   const out = new Float32Array(3 * size * size)
   const hw = size * size
   for (let i = 0; i < hw; i++) {
@@ -44,10 +50,11 @@ async function main() {
   fs.mkdirSync(TMP_FRAMES, { recursive: true })
 
   try {
-    // 1. Decode sample_traffic.mp4 at 8 FPS using PyAV
-    execFileSync('python3', [
-      '-c',
-      `
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        `
 import av, os
 c = av.open(${JSON.stringify(MP4_PATH)})
 stream = c.streams.video[0]
@@ -63,7 +70,9 @@ for frame in c.decode(video=0):
     next_t += step
 print(f"Extracted {idx} frames")
       `.trim(),
-    ], { stdio: 'inherit' })
+      ],
+      { stdio: 'inherit' },
+    )
 
     const frameFiles = fs
       .readdirSync(TMP_FRAMES)
@@ -71,15 +80,16 @@ print(f"Extracted {idx} frames")
       .sort()
     assert.ok(frameFiles.length >= 10, `Expected >= 10 frames, got ${frameFiles.length}`)
 
-    ort.env.wasm.numThreads = 1
+    ort.env.wasm.numThreads = 4
     ort.env.wasm.wasmPaths = pathToFileURL(ORT_DIR).href + '/'
 
     const yolo = await ort.InferenceSession.create(path.join(MODELS_DIR, 'yolov10n.onnx'), {
       executionProviders: ['wasm'],
     })
-    const siglip = await ort.InferenceSession.create(path.join(MODELS_DIR, 'siglip2_vision.onnx'), {
-      executionProviders: ['wasm'],
-    })
+    const siglip = await ort.InferenceSession.create(
+      path.join(MODELS_DIR, 'siglip2_p32_vision.onnx'),
+      { executionProviders: ['wasm'] },
+    )
 
     const line: DetectionLine = {
       id: 'line_test',
@@ -94,6 +104,7 @@ print(f"Extracted {idx} frames")
     }
 
     const tracker = new ByteTracker({ highThresh: 0.36, lowThresh: 0.16, maxLostFrames: 18 })
+    const stabilizer = new CameraStabilizer()
     const events: Array<{
       frame: string
       trackId: number
@@ -124,7 +135,7 @@ print(f"Extracted {idx} frames")
         images: new ort.Tensor('float32', rgbToNchwYolo(yoloRgb, 640), [1, 3, 640, 640]),
       })
       const outData = yRes.output0.data as Float32Array
-      const dets: RawDetection[] = []
+      const rawDets: RawDetection[] = []
       for (let i = 0; i < 300; i++) {
         const off = i * 6
         const score = outData[off + 4]
@@ -136,12 +147,33 @@ print(f"Extracted {idx} frames")
           const x2 = Math.max(0, Math.min(1, (outData[off + 2] - padX) / scale / origW))
           const y2 = Math.max(0, Math.min(1, (outData[off + 3] - padY) / scale / origH))
           if (x2 - x1 > 0.01 && y2 - y1 > 0.01) {
-            dets.push({ bbox: { x1, y1, x2, y2 }, yoloClass, score })
+            rawDets.push({ bbox: { x1, y1, x2, y2 }, yoloClass, score })
           }
         }
       }
 
-      const { activeTracks } = tracker.update(dets)
+      const stabRgba = await sharp(imgBuf)
+        .resize(STAB_W, STAB_H, { fit: 'fill' })
+        .ensureAlpha()
+        .raw()
+        .toBuffer()
+      const edgeMap = computeEdgeMapFromRgba(new Uint8ClampedArray(stabRgba), STAB_W, STAB_H)
+      const offset = stabilizer.estimateFromEdgeMap(
+        edgeMap,
+        rawDets.map((d) => d.bbox),
+      )
+
+      const stabDets: RawDetection[] = rawDets.map((d) => ({
+        ...d,
+        bbox: {
+          x1: d.bbox.x1 - offset.dx,
+          y1: d.bbox.y1 - offset.dy,
+          x2: d.bbox.x2 - offset.dx,
+          y2: d.bbox.y2 - offset.dy,
+        },
+      }))
+
+      const { activeTracks } = tracker.update(stabDets)
       for (const track of activeTracks) {
         if (track.hits < 2 || track.countedLines.has(line.id)) continue
         const dir = checkLineCrossing(track.prevAnchor, track.currAnchor, line)
@@ -150,18 +182,18 @@ print(f"Extracted {idx} frames")
 
         let emb: number[] | undefined
         if (track.yoloClass !== 'person') {
-          const sx = Math.max(0, Math.floor(track.bbox.x1 * origW))
-          const sy = Math.max(0, Math.floor(track.bbox.y1 * origH))
-          const ex = Math.min(origW, Math.ceil(track.bbox.x2 * origW))
-          const ey = Math.min(origH, Math.ceil(track.bbox.y2 * origH))
+          const sx = Math.max(0, Math.floor((track.bbox.x1 + offset.dx) * origW))
+          const sy = Math.max(0, Math.floor((track.bbox.y1 + offset.dy) * origH))
+          const ex = Math.min(origW, Math.ceil((track.bbox.x2 + offset.dx) * origW))
+          const ey = Math.min(origH, Math.ceil((track.bbox.y2 + offset.dy) * origH))
           const cropRgb = await sharp(imgBuf)
             .extract({ left: sx, top: sy, width: Math.max(2, ex - sx), height: Math.max(2, ey - sy) })
-            .resize(224, 224, { fit: 'contain', background: { r: 128, g: 128, b: 128 } })
+            .resize(256, 256, { fit: 'contain', background: { r: 128, g: 128, b: 128 } })
             .removeAlpha()
             .raw()
             .toBuffer()
           const sRes = await siglip.run({
-            pixel_values: new ort.Tensor('float32', rgbToNchwSiglip(cropRgb, 224), [1, 3, 224, 224]),
+            pixel_values: new ort.Tensor('float32', rgbToNchwSiglip(cropRgb, 256), [1, 3, 256, 256]),
           })
           emb = l2Normalize(sRes.pooler_output.data as Float32Array)
         }

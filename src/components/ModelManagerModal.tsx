@@ -183,7 +183,7 @@ export function ModelManagerModal({
             onClick={handlePrecacheDefaults}
           >
             <Download size={15} />
-            {lang === 'zh-HK' ? '下載並快取預設模型 (約 73MB)' : 'Pre-download Default Models (~73MB)'}
+            {lang === 'zh-HK' ? '下載並快取預設模型 (約 105MB)' : 'Pre-download Default Models (~105MB)'}
           </button>
 
           <label htmlFor="input-import-onnx" className="btn btn-emerald" style={{ cursor: 'pointer' }}>
@@ -231,8 +231,8 @@ export function ModelManagerModal({
         >
           <strong>{lang === 'zh-HK' ? '公司防火牆離線貼士：' : 'Corporate Firewall Tip:'}</strong>{' '}
           {lang === 'zh-HK'
-            ? '若公司電腦無法連線下載，可在屋企打開本網頁按「下載並快取」或直接從網站 ./models/ 下載 yolov10n.onnx 與 siglip2_vision.onnx，複製到手指後在此按「手動選擇本機 .onnx 模型檔匯入」即可。'
-            : 'If blocked on a corporate network, save yolov10n.onnx and siglip2_vision.onnx from another machine and import them here.'}
+            ? '若公司電腦無法連線下載，可在屋企打開本網頁按「下載並快取」或直接從網站 ./models/ 下載 yolov10n.onnx 與 siglip2_p32_vision.onnx，複製到手指後在此按「手動選擇本機 .onnx 模型檔匯入」即可。'
+            : 'If blocked on a corporate network, save yolov10n.onnx and siglip2_p32_vision.onnx from another machine and import them here.'}
         </div>
       </div>
     </div>

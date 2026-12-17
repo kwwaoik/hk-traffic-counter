@@ -4,7 +4,7 @@ import { AutoTokenizer, SiglipTextModel } from '@huggingface/transformers'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const OUT_FILE = path.join(ROOT, 'src', 'data', 'hkTextEmbeddings.json')
-const MODEL_ID = 'onnx-community/siglip2-base-patch16-224-ONNX'
+const MODEL_ID = 'onnx-community/siglip2-base-patch32-256-ONNX'
 
 const CLASS_PROMPTS = {
   PC: [
@@ -112,7 +112,7 @@ async function main() {
   fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true })
   const payload = {
     modelId: MODEL_ID,
-    encoder: 'siglip2-base-patch16-224',
+    encoder: 'siglip2-base-patch32-256',
     embeddingDim: 768,
     generatedAt: new Date().toISOString(),
     classes,

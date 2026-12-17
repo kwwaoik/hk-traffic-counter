@@ -291,6 +291,7 @@ export function AnalyzeWorkspace({
         isAnalyzing={isRunning}
         livePreviewCanvasRef={livePreviewCanvasRef}
         liveOverlayBoxes={pipelineProgress?.overlayBoxes || []}
+        liveCameraOffset={pipelineProgress?.cameraOffset}
         trajectories={trajectories}
         seekRequest={seekRequest}
       />

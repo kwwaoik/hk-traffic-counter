@@ -29,6 +29,7 @@ interface HeaderBarProps {
   onLoadDemo: () => void
   onOpenModels: () => void
   backend: InferenceBackend | null
+  wasmThreads: number
   modelsReady: boolean
   pendingReviewCount: number
 }
@@ -46,9 +47,32 @@ export function HeaderBar({
   onLoadDemo,
   onOpenModels,
   backend,
+  wasmThreads,
   modelsReady,
   pendingReviewCount,
 }: HeaderBarProps) {
+  const isCoi = typeof window !== 'undefined' && Boolean(window.crossOriginIsolated)
+  const expectedCores =
+    typeof navigator !== 'undefined'
+      ? Math.min(6, Math.max(2, (navigator.hardwareConcurrency || 4) - 1))
+      : 4
+
+  const backendBadgeLabel = modelsReady
+    ? backend === 'webgpu'
+      ? t(lang, 'backendWebgpu')
+      : wasmThreads > 1
+        ? lang === 'zh-HK'
+          ? `CPU WASM (${wasmThreads} 核 SIMD)`
+          : `CPU WASM (${wasmThreads} Threads)`
+        : lang === 'zh-HK'
+          ? 'CPU WASM (單核)'
+          : 'CPU WASM (1 Thread)'
+    : isCoi
+      ? lang === 'zh-HK'
+        ? `待載入模型・${expectedCores} 核加速就緒`
+        : `Not Loaded • ${expectedCores}-Core Ready`
+      : t(lang, 'backendNotLoaded')
+
   return (
     <>
       <header className="app-header">
@@ -129,16 +153,16 @@ export function HeaderBar({
                 modelsReady
                   ? backend === 'webgpu'
                     ? 'badge-emerald'
-                    : 'badge-navy'
-                  : 'badge-neutral'
+                    : wasmThreads > 1
+                      ? 'badge-emerald'
+                      : 'badge-navy'
+                  : isCoi
+                    ? 'badge-navy'
+                    : 'badge-neutral'
               }`}
             >
               <Cpu size={12} />
-              {modelsReady
-                ? backend === 'webgpu'
-                  ? t(lang, 'backendWebgpu')
-                  : t(lang, 'backendWasm')
-                : t(lang, 'backendNotLoaded')}
+              {backendBadgeLabel}
             </span>
 
             <button

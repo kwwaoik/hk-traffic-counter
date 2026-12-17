@@ -69,10 +69,13 @@ function makeBlankSession(index = 1): SurveySession {
     clips: [],
     lines: [],
     wholeFrameFallback: true,
-    sampleFps: 8,
+    sampleFps: 5,
     yoloVariant: 'yolov10n',
     confidenceThreshold: 0.62,
     yoloConfThreshold: 0.28,
+    stabilizeCamera: true,
+    hideLivePreview: false,
+    coarseOnlyFastMode: false,
     pcuFactors: { ...DEFAULT_PCU_FACTORS },
     status: 'draft',
     createdAt: Date.now(),
@@ -106,6 +109,7 @@ export function App() {
   const [modelModalOpen, setModelModalOpen] = useState(false)
   const [modelsCachedReady, setModelsCachedReady] = useState(false)
   const [backend, setBackend] = useState<InferenceBackend | null>(null)
+  const [wasmThreads, setWasmThreads] = useState<number>(1)
   const [modelsLoaded, setModelsLoaded] = useState(false)
 
   const [isRunning, setIsRunning] = useState(false)
@@ -122,7 +126,7 @@ export function App() {
   const refreshModelCacheFlag = useCallback(async () => {
     const status = await getModelCacheStatus()
     const yoloReady = status.some((s) => s.file === 'yolov10n.onnx' && s.source !== 'not-cached')
-    const siglipReady = status.some((s) => s.file === 'siglip2_vision.onnx' && s.source !== 'not-cached')
+    const siglipReady = status.some((s) => s.file === 'siglip2_p32_vision.onnx' && s.source !== 'not-cached')
     setModelsCachedReady(yoloReady && siglipReady)
   }, [])
 
@@ -339,6 +343,7 @@ export function App() {
           onModelsReady: (info) => {
             setModelProgress(null)
             setBackend(info.backend)
+            setWasmThreads(info.wasmThreads)
             setModelsLoaded(true)
             refreshModelCacheFlag()
           },
@@ -539,28 +544,32 @@ export function App() {
   }
 
   const handleImportBankFile = async (file: File) => {
-    const text = await file.text()
-    const parsed = parseBankJson(text)
-    const mergeRes = mergeFingerprintBanks(bank, parsed.exemplars)
-    if (mergeRes.added.length > 0) {
-      await putBankExemplars(mergeRes.added)
-      setBank(mergeRes.merged)
+    try {
+      const text = await file.text()
+      const parsed = parseBankJson(text)
+      const mergeRes = mergeFingerprintBanks(bank, parsed.exemplars)
+      if (mergeRes.added.length > 0) {
+        await putBankExemplars(mergeRes.added)
+        setBank(mergeRes.merged)
+      }
+      const rescore = reclassifyUnreviewedEvents(
+        events,
+        mergeRes.merged,
+        activeSession.confidenceThreshold,
+      )
+      const modified = rescore.updatedEvents.filter((ev, idx) => ev !== events[idx])
+      if (modified.length > 0) {
+        await putEvents(modified)
+      }
+      setEvents(rescore.updatedEvents)
+      setLastRescoreBanner(
+        lang === 'zh-HK'
+          ? `已匯入並合併 ${mergeRes.added.length} 筆團隊指紋（跳過重複 ${mergeRes.skippedCount} 筆），並即時重算更新 ${rescore.changedCount} 筆待覆核車輛。`
+          : `Merged ${mergeRes.added.length} exemplars (${mergeRes.skippedCount} duplicates skipped) and re-scored ${rescore.changedCount} items.`,
+      )
+    } catch (err) {
+      setLastRescoreBanner(err instanceof Error ? err.message : String(err))
     }
-    const rescore = reclassifyUnreviewedEvents(
-      events,
-      mergeRes.merged,
-      activeSession.confidenceThreshold,
-    )
-    const modified = rescore.updatedEvents.filter((ev, idx) => ev !== events[idx])
-    if (modified.length > 0) {
-      await putEvents(modified)
-    }
-    setEvents(rescore.updatedEvents)
-    setLastRescoreBanner(
-      lang === 'zh-HK'
-        ? `已匯入並合併 ${mergeRes.added.length} 筆團隊指紋（跳過重複 ${mergeRes.skippedCount} 筆），並即時重算更新 ${rescore.changedCount} 筆待覆核車輛。`
-        : `Merged ${mergeRes.added.length} exemplars (${mergeRes.skippedCount} duplicates skipped) and re-scored ${rescore.changedCount} items.`,
-    )
   }
 
   const handleResetBank = async () => {
@@ -598,6 +607,7 @@ export function App() {
         onLoadDemo={handleLoadDemo}
         onOpenModels={() => setModelModalOpen(true)}
         backend={backend}
+        wasmThreads={wasmThreads}
         modelsReady={modelsLoaded || modelsCachedReady}
         pendingReviewCount={pendingReviewCount}
       />

@@ -8,6 +8,12 @@ import {
 } from '../src/ai/classifier.ts'
 import { clusterUnreviewedEvents, selectMedoidEventIds } from '../src/ai/clustering.ts'
 import { checkLineCrossing } from '../src/ai/geometry.ts'
+import {
+  CameraStabilizer,
+  STAB_H,
+  STAB_W,
+  computeEdgeMapFromRgba,
+} from '../src/ai/stabilizer.ts'
 import textEmbeddingsJson from '../src/data/hkTextEmbeddings.json'
 import type { CountEvent, DetectionLine, FingerprintExemplar, SurveySession } from '../src/types/survey.ts'
 import { DEFAULT_PCU_FACTORS } from '../src/types/taxonomy.ts'
@@ -165,6 +171,16 @@ async function main() {
   const mergedDup = mergeFingerprintBanks(bank, parsed.exemplars)
   assert.equal(mergedDup.added.length, 0)
   assert.equal(mergedDup.skippedCount, 1)
+
+  const legacyBankJson = JSON.stringify({
+    version: 1,
+    bankName: 'Legacy Patch16',
+    updatedAt: '2026-01-01T00:00:00Z',
+    encoder: 'siglip2-base-patch16-224',
+    embeddingDim: 768,
+    exemplars: bank,
+  })
+  assert.throws(() => parseBankJson(legacyBankJson), /不相容/)
   console.log('   OK!')
 
   console.log('4. Testing 15-min analytics, Peak Hour, PHF, PCU & ExcelJS workbook...')
@@ -181,10 +197,11 @@ async function main() {
     ],
     lines: [line],
     wholeFrameFallback: false,
-    sampleFps: 8,
+    sampleFps: 5,
     yoloVariant: 'yolov10n',
     confidenceThreshold: 0.62,
     yoloConfThreshold: 0.28,
+    stabilizeCamera: true,
     pcuFactors: { ...DEFAULT_PCU_FACTORS },
     status: 'completed',
     createdAt: baseMs,
@@ -239,6 +256,93 @@ async function main() {
   assert.ok(wbRead.getWorksheet('Overall 15-min'))
   assert.ok(wbRead.getWorksheet('Event Log'))
   console.log('   OK! Excel sheets:', wbRead.worksheets.map((w) => w.name))
+
+  console.log('5. Testing CameraStabilizer with +10,-6 px shake + center bus occlusion + parked car...')
+  function buildStreetRgba(shiftX: number, shiftY: number, busBox?: { x1: number; y1: number; x2: number; y2: number }) {
+    const rgba = new Uint8ClampedArray(STAB_W * STAB_H * 4)
+    for (let y = 0; y < STAB_H; y++) {
+      for (let x = 0; x < STAB_W; x++) {
+        const wx = x - shiftX
+        const wy = y - shiftY
+        // Rich deterministic architectural/road-marking texture across whole frame
+        const stripe = ((Math.floor(wx / 7) + Math.floor(wy / 6)) % 2 === 0 ? 70 : 185)
+        const curb = Math.abs((wx * 3 + wy * 2) % 19) < 4 ? 240 : stripe
+        const p = (y * STAB_W + x) * 4
+        rgba[p] = curb
+        rgba[p + 1] = curb
+        rgba[p + 2] = curb
+        rgba[p + 3] = 255
+      }
+    }
+    if (busBox) {
+      const bx1 = Math.max(0, Math.floor(busBox.x1 * STAB_W))
+      const by1 = Math.max(0, Math.floor(busBox.y1 * STAB_H))
+      const bx2 = Math.min(STAB_W, Math.ceil(busBox.x2 * STAB_W))
+      const by2 = Math.min(STAB_H, Math.ceil(busBox.y2 * STAB_H))
+      for (let y = by1; y < by2; y++) {
+        for (let x = bx1; x < bx2; x++) {
+          const p = (y * STAB_W + x) * 4
+          const v = (x + y) % 8 < 4 ? 220 : 30
+          rgba[p] = v
+          rgba[p + 1] = 40
+          rgba[p + 2] = 40
+        }
+      }
+    }
+    return rgba
+  }
+
+  const stabilizer = new CameraStabilizer()
+  const refEdge = computeEdgeMapFromRgba(buildStreetRgba(0, 0))
+  const off0 = stabilizer.estimateFromEdgeMap(refEdge, [])
+  assert.equal(off0.dx, 0)
+  assert.equal(off0.dy, 0)
+
+  // Shake by (+10, -6) pixels while a huge moving bus covers middle of road!
+  const busBox = { x1: 0.32, y1: 0.25, x2: 0.68, y2: 0.78 }
+  const shakenEdge = computeEdgeMapFromRgba(buildStreetRgba(10, -6, busBox))
+  const off1 = stabilizer.estimateFromEdgeMap(shakenEdge, [busBox])
+  const recoveredPxX = off1.dx * STAB_W
+  const recoveredPxY = off1.dy * STAB_H
+  assert.ok(Math.abs(recoveredPxX - 10) <= 1.5, `Expected dx ~10px, got ${recoveredPxX}`)
+  assert.ok(Math.abs(recoveredPxY - -6) <= 1.5, `Expected dy ~-6px, got ${recoveredPxY}`)
+
+  // Parked car sitting right above y=0.50 line (bottom y2=0.49 in ref coords)
+  // Without stabilization, a -6px (-0.067) vertical shake could shift detections across line;
+  // WITH stabilization (-offset), its stabilized anchor stays pinned at 0.49 => 0 false crossings!
+  const parkedTracker = new ByteTracker()
+  let falseCrossings = 0
+  for (const [sx, sy] of [
+    [0, 0],
+    [10, -6],
+    [-8, 5],
+    [0, 0],
+  ] as const) {
+    const curEdge = computeEdgeMapFromRgba(buildStreetRgba(sx, sy, busBox))
+    const curOff = stabilizer.estimateFromEdgeMap(curEdge, [busBox])
+    const rawParkedBox = {
+      x1: 0.1 + curOff.dx,
+      y1: 0.39 + curOff.dy,
+      x2: 0.2 + curOff.dx,
+      y2: 0.49 + curOff.dy,
+    }
+    const stabParkedBox = {
+      x1: rawParkedBox.x1 - curOff.dx,
+      y1: rawParkedBox.y1 - curOff.dy,
+      x2: rawParkedBox.x2 - curOff.dx,
+      y2: rawParkedBox.y2 - curOff.dy,
+    }
+    const { activeTracks } = parkedTracker.update([
+      { bbox: stabParkedBox, yoloClass: 'car', score: 0.95 },
+    ])
+    for (const t of activeTracks) {
+      if (t.hits >= 2 && checkLineCrossing(t.prevAnchor, t.currAnchor, line)) {
+        falseCrossings++
+      }
+    }
+  }
+  assert.equal(falseCrossings, 0, 'Parked car near line must have 0 false crossings under shake')
+  console.log(`   OK! Shake recovered: (${recoveredPxX.toFixed(2)}px, ${recoveredPxY.toFixed(2)}px), false crossings: 0`)
 
   console.log('\n[test-core] ALL CORE TESTS PASSED!')
 }

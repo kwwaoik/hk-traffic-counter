@@ -3,6 +3,7 @@ import * as ort from 'onnxruntime-web'
 import { loadModelBuffer } from '../storage/modelLoader'
 import type {
   BBoxNormalized,
+  CameraOffsetSample,
   CountEvent,
   DetectionLine,
   FingerprintExemplar,
@@ -13,15 +14,18 @@ import type {
 } from '../types/survey'
 import { COCO_TRAFFIC_ID_MAP, type HkClassId, type YoloCoarseClass } from '../types/taxonomy'
 import { ByteTracker, type ActiveTrack, type RawDetection } from './bytetrack'
-import { averageEmbeddings, classifyWithHybridEngine, l2Normalize } from './classifier'
+import { classifyWithHybridEngine, l2Normalize } from './classifier'
 import { checkLineCrossing, lineMatchesYoloClass } from './geometry'
-import { letterboxCropSiglip, letterboxYolo } from './preprocess'
+import { extractCropThumbnailOnly, letterboxCropSiglip, letterboxYolo } from './preprocess'
+import { CameraStabilizer } from './stabilizer'
 
 interface InitModelsPayload {
   baseUrl: string
   yoloVariant: YoloModelVariant
   yoloConfThreshold: number
   confidenceThreshold: number
+  stabilizeCamera: boolean
+  coarseOnlyFastMode: boolean
   lines: DetectionLine[]
   wholeFrameFallback: boolean
   bank: FingerprintExemplar[]
@@ -33,6 +37,8 @@ interface StartSessionPayload {
   wholeFrameFallback: boolean
   yoloConfThreshold: number
   confidenceThreshold: number
+  stabilizeCamera: boolean
+  coarseOnlyFastMode: boolean
   bank: FingerprintExemplar[]
   startTrackId?: number
 }
@@ -54,35 +60,29 @@ type WorkerInMessage =
   | { type: 'FLUSH_TRACKS' }
   | { type: 'RESET' }
 
-interface TrackCandidateCrop {
-  quality: number
-  tensorData: Float32Array
-  cropBlob: Blob
-  bbox: BBoxNormalized
-  clipIndex: number
-  clipTimeSec: number
-}
-
 let yoloSession: ort.InferenceSession | null = null
 let siglipSession: ort.InferenceSession | null = null
 let loadedYoloVariant: YoloModelVariant | null = null
 let activeBackend: InferenceBackend = 'wasm'
+let activeWasmThreads = 1
 
 let sessionId = 'session'
 let lines: DetectionLine[] = []
 let wholeFrameFallback = false
 let yoloConfThreshold = 0.28
 let confidenceThreshold = 0.62
+let stabilizeCamera = true
+let coarseOnlyFastMode = false
 let bank: FingerprintExemplar[] = []
 
 const tracker = new ByteTracker({ highThresh: 0.36, lowThresh: 0.16, maxLostFrames: 18 })
-const trackCrops = new Map<number, TrackCandidateCrop[]>()
+const stabilizer = new CameraStabilizer()
 const trackFirstAnchor = new Map<number, { x: number; y: number }>()
 const trackKnownClass = new Map<
   number,
   { classId: HkClassId; confidence: number; needsReview: boolean }
 >()
-const trackLastSampleTime = new Map<number, number>()
+let lastClipIndex = -1
 let eventSeq = 1
 
 function postMsg(msg: unknown, transfer?: Transferable[]) {
@@ -110,24 +110,45 @@ function defaultHkForCoarse(yoloClass: YoloCoarseClass): HkClassId {
   }
 }
 
+function clampBox(b: BBoxNormalized): BBoxNormalized {
+  const x1 = Math.max(0, Math.min(0.99, b.x1))
+  const y1 = Math.max(0, Math.min(0.99, b.y1))
+  const x2 = Math.max(x1 + 0.005, Math.min(1, b.x2))
+  const y2 = Math.max(y1 + 0.005, Math.min(1, b.y2))
+  return { x1, y1, x2, y2 }
+}
+
 async function createSessionWithFallback(
   modelBuffer: ArrayBuffer,
   preferWebGpu: boolean,
-): Promise<{ session: ort.InferenceSession; backend: InferenceBackend }> {
+): Promise<{ session: ort.InferenceSession; backend: InferenceBackend; threads: number }> {
   if (preferWebGpu) {
     try {
       const s = await ort.InferenceSession.create(modelBuffer, {
         executionProviders: ['webgpu'],
       })
-      return { session: s, backend: 'webgpu' }
+      return { session: s, backend: 'webgpu', threads: 1 }
     } catch (err) {
       console.warn('[aiWorker] WebGPU session creation failed, falling back to WASM:', err)
     }
   }
-  const s = await ort.InferenceSession.create(modelBuffer, {
-    executionProviders: ['wasm'],
-  })
-  return { session: s, backend: 'wasm' }
+
+  try {
+    const s = await ort.InferenceSession.create(modelBuffer, {
+      executionProviders: ['wasm'],
+    })
+    return { session: s, backend: 'wasm', threads: ort.env.wasm.numThreads ?? 1 }
+  } catch (err) {
+    if ((ort.env.wasm.numThreads ?? 1) > 1) {
+      console.warn('[aiWorker] Multi-thread WASM failed, retrying single-thread:', err)
+      ort.env.wasm.numThreads = 1
+      const s = await ort.InferenceSession.create(modelBuffer, {
+        executionProviders: ['wasm'],
+      })
+      return { session: s, backend: 'wasm', threads: 1 }
+    }
+    throw err
+  }
 }
 
 async function handleInitModels(payload: InitModelsPayload) {
@@ -136,12 +157,14 @@ async function handleInitModels(payload: InitModelsPayload) {
   wholeFrameFallback = payload.wholeFrameFallback
   yoloConfThreshold = payload.yoloConfThreshold
   confidenceThreshold = payload.confidenceThreshold
+  stabilizeCamera = payload.stabilizeCamera
+  coarseOnlyFastMode = payload.coarseOnlyFastMode
   bank = payload.bank
 
   ort.env.wasm.wasmPaths = new URL('./ort/', baseUrl).href
-  ort.env.wasm.numThreads = self.crossOriginIsolated
-    ? Math.min(4, navigator.hardwareConcurrency || 4)
-    : 1
+  const hwCores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4
+  const targetThreads = self.crossOriginIsolated ? Math.min(6, Math.max(2, hwCores - 1)) : 1
+  ort.env.wasm.numThreads = targetThreads
   ort.env.wasm.proxy = false
 
   let preferWebGpu = false
@@ -173,11 +196,12 @@ async function handleInitModels(payload: InitModelsPayload) {
     const created = await createSessionWithFallback(buffer, preferWebGpu)
     yoloSession = created.session
     activeBackend = created.backend
+    activeWasmThreads = created.threads
     loadedYoloVariant = yoloVariant
   }
 
-  if (!siglipSession) {
-    const siglipFile = 'siglip2_vision.onnx'
+  if (!coarseOnlyFastMode && !siglipSession) {
+    const siglipFile = 'siglip2_p32_vision.onnx'
     postMsg({
       type: 'MODEL_PROGRESS',
       payload: { model: siglipFile, loaded: 0, total: 1, stage: 'downloading' },
@@ -194,13 +218,17 @@ async function handleInitModels(payload: InitModelsPayload) {
     })
     const created = await createSessionWithFallback(buffer, activeBackend === 'webgpu')
     siglipSession = created.session
-    if (created.backend === 'wasm') activeBackend = 'wasm'
+    if (created.backend === 'wasm') {
+      activeBackend = 'wasm'
+      activeWasmThreads = created.threads
+    }
   }
 
   postMsg({
     type: 'MODELS_READY',
     payload: {
       backend: activeBackend,
+      wasmThreads: activeBackend === 'webgpu' ? 1 : activeWasmThreads,
       yoloVariant: loadedYoloVariant,
     },
   })
@@ -240,104 +268,54 @@ function decodeYoloDetections(
   return dets
 }
 
-async function maybeCaptureBestCrop(
+async function classifyCrossingOnce(
   track: ActiveTrack,
   bitmap: ImageBitmap,
-  clipIndex: number,
-  clipTimeSec: number,
-) {
-  const existing = trackCrops.get(track.trackId) || []
-  const lastT = trackLastSampleTime.get(track.trackId) ?? -999
-  if (existing.length >= 3 && clipTimeSec - lastT < 0.35) return
-
-  const bw = track.bbox.x2 - track.bbox.x1
-  const bh = track.bbox.y2 - track.bbox.y1
-  const area = bw * bh
-  if (area < 0.0005) return
-
-  // Heuristic pre-filter before doing canvas work
-  const approxQuality = area * track.yoloScore
-  const minExisting = existing.length >= 3 ? existing[existing.length - 1].quality : 0
-  if (existing.length >= 3 && approxQuality * 1.6 < minExisting) return
-
-  const { tensorData, cropBlob, sharpnessScore } = await letterboxCropSiglip(bitmap, track.bbox, 224)
-  const quality = area * track.yoloScore * (1 + Math.min(2, sharpnessScore / 20))
-
-  // For pedestrians we only need 1 clean crop thumbnail (no tensorData needed)
-  const candidate: TrackCandidateCrop = {
-    quality,
-    tensorData: track.yoloClass === 'person' ? new Float32Array(0) : tensorData,
-    cropBlob,
-    bbox: track.bbox,
-    clipIndex,
-    clipTimeSec,
-  }
-
-  const next = [...existing, candidate].sort((a, b) => b.quality - a.quality).slice(0, 3)
-  trackCrops.set(track.trackId, next)
-  trackLastSampleTime.set(track.trackId, clipTimeSec)
-}
-
-async function embedAndClassifyTrack(track: ActiveTrack): Promise<{
+  rawBbox: BBoxNormalized,
+): Promise<{
   classId: HkClassId
   confidence: number
   margin: number
   needsReview: boolean
   embedding?: number[]
-  bestCrop?: TrackCandidateCrop
+  cropBlob?: Blob
 }> {
-  const crops = trackCrops.get(track.trackId) || []
-  const bestCrop = crops[0]
-
-  if (track.yoloClass === 'person') {
-    const res = classifyWithHybridEngine({
-      yoloClass: 'person',
-      yoloConfidence: track.yoloScore,
-      bbox: track.bbox,
-      bank,
-      confidenceThreshold,
-    })
-    return { ...res, bestCrop }
-  }
-
-  if (!siglipSession || crops.length === 0) {
+  if (track.yoloClass === 'person' || coarseOnlyFastMode || !siglipSession) {
+    const cropBlob = await extractCropThumbnailOnly(bitmap, rawBbox)
     const res = classifyWithHybridEngine({
       yoloClass: track.yoloClass,
       yoloConfidence: track.yoloScore,
-      bbox: track.bbox,
+      bbox: rawBbox,
       bank,
       confidenceThreshold,
     })
-    return { ...res, bestCrop }
-  }
-
-  // Run SigLIP2 vision encoder on top 1..3 best crops and L2-average
-  const frameEmbeddings: number[][] = []
-  const inputName = siglipSession.inputNames[0] || 'pixel_values'
-  for (const c of crops.slice(0, 3)) {
-    if (c.tensorData.length === 0) continue
-    const tensor = new ort.Tensor('float32', c.tensorData, [1, 3, 224, 224])
-    const out = await siglipSession.run({ [inputName]: tensor })
-    const pooler = out.pooler_output || out[siglipSession.outputNames[0]]
-    if (pooler && pooler.data) {
-      frameEmbeddings.push(l2Normalize(pooler.data as Float32Array))
+    return {
+      ...res,
+      needsReview: track.yoloClass === 'person' ? res.needsReview : !coarseOnlyFastMode,
+      cropBlob,
     }
   }
 
-  const avgEmb = frameEmbeddings.length > 0 ? averageEmbeddings(frameEmbeddings) : undefined
+  const { tensorData, cropBlob } = await letterboxCropSiglip(bitmap, rawBbox, 256)
+  const inputName = siglipSession.inputNames[0] || 'pixel_values'
+  const tensor = new ort.Tensor('float32', tensorData, [1, 3, 256, 256])
+  const out = await siglipSession.run({ [inputName]: tensor })
+  const pooler = out.pooler_output || out[siglipSession.outputNames[0]]
+  const embedding = pooler?.data ? l2Normalize(pooler.data as Float32Array) : undefined
+
   const res = classifyWithHybridEngine({
-    embedding: avgEmb,
+    embedding,
     yoloClass: track.yoloClass,
     yoloConfidence: track.yoloScore,
-    bbox: track.bbox,
+    bbox: rawBbox,
     bank,
     confidenceThreshold,
   })
 
   return {
     ...res,
-    embedding: avgEmb,
-    bestCrop,
+    embedding,
+    cropBlob,
   }
 }
 
@@ -348,12 +326,17 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
       throw new Error('YOLO model not initialized')
     }
 
+    if (clipIndex !== lastClipIndex) {
+      stabilizer.reset()
+      lastClipIndex = clipIndex
+    }
+
     const prep = letterboxYolo(bitmap, 640)
     const yoloInputName = yoloSession.inputNames[0] || 'images'
     const yoloTensor = new ort.Tensor('float32', prep.tensorData, [1, 3, 640, 640])
     const yoloOut = await yoloSession.run({ [yoloInputName]: yoloTensor })
     const outTensor = yoloOut.output0 || yoloOut[yoloSession.outputNames[0]]
-    const detections = decodeYoloDetections(
+    const rawDetections = decodeYoloDetections(
       outTensor.data as Float32Array,
       prep.scale,
       prep.padX,
@@ -363,14 +346,33 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
       Math.min(0.18, yoloConfThreshold),
     )
 
-    const { activeTracks, removedTracks } = tracker.update(detections)
+    // Estimate background camera shake (dx, dy) masking out moving YOLO boxes
+    const offset: CameraOffsetSample = stabilizeCamera
+      ? stabilizer.estimateFromBitmap(
+          bitmap,
+          rawDetections.map((d) => d.bbox),
+        )
+      : { dx: 0, dy: 0, confidence: 1 }
 
-    // Clean up memory for expired tracks
+    // Shift detections into stabilized reference coordinate system before tracking & crossing
+    const stabilizedDetections: RawDetection[] =
+      stabilizeCamera && (offset.dx !== 0 || offset.dy !== 0)
+        ? rawDetections.map((d) => ({
+            ...d,
+            bbox: {
+              x1: d.bbox.x1 - offset.dx,
+              y1: d.bbox.y1 - offset.dy,
+              x2: d.bbox.x2 - offset.dx,
+              y2: d.bbox.y2 - offset.dy,
+            },
+          }))
+        : rawDetections
+
+    const { activeTracks, removedTracks } = tracker.update(stabilizedDetections)
+
     for (const dead of removedTracks) {
-      trackCrops.delete(dead.trackId)
       trackFirstAnchor.delete(dead.trackId)
       trackKnownClass.delete(dead.trackId)
-      trackLastSampleTime.delete(dead.trackId)
     }
 
     const enabledLines = lines.filter((l) => l.enabled)
@@ -381,9 +383,15 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
       if (!trackFirstAnchor.has(track.trackId)) {
         trackFirstAnchor.set(track.trackId, { ...track.currAnchor })
       }
-      await maybeCaptureBestCrop(track, bitmap, clipIndex, clipTimeSec)
 
-      // 1. Check virtual detection line crossings
+      // Raw frame bbox for cropping directly from current ImageBitmap
+      const rawBbox = clampBox({
+        x1: track.bbox.x1 + offset.dx,
+        y1: track.bbox.y1 + offset.dy,
+        x2: track.bbox.x2 + offset.dx,
+        y2: track.bbox.y2 + offset.dy,
+      })
+
       if (enabledLines.length > 0 && track.hits >= 2) {
         for (const line of enabledLines) {
           if (track.countedLines.has(line.id)) continue
@@ -392,7 +400,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
           const dir = checkLineCrossing(track.prevAnchor, track.currAnchor, line)
           if (dir) {
             track.countedLines.add(line.id)
-            const classified = await embedAndClassifyTrack(track)
+            const classified = await classifyCrossingOnce(track, bitmap, rawBbox)
             trackKnownClass.set(track.trackId, {
               classId: classified.classId,
               confidence: classified.confidence,
@@ -400,7 +408,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
             })
 
             const evId = `ev_${sessionId}_${Date.now()}_${eventSeq++}`
-            const cropId = classified.bestCrop ? `crop_${evId}` : undefined
+            const cropId = classified.cropBlob ? `crop_${evId}` : undefined
             const dirLabel = dir === 'AB' ? line.dirABLabel : line.dirBALabel
 
             newEvents.push({
@@ -426,19 +434,19 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
               deleted: false,
               source: 'ai',
               cropId,
-              bbox: track.bbox,
+              bbox: rawBbox,
               createdAt: Date.now(),
             })
 
-            if (classified.bestCrop && cropId) {
+            if (classified.cropBlob && cropId) {
               newCrops.push({
                 id: cropId,
                 sessionId,
                 eventId: evId,
-                clipIndex: classified.bestCrop.clipIndex,
-                clipTimeSec: classified.bestCrop.clipTimeSec,
-                blob: classified.bestCrop.cropBlob,
-                frameBbox: classified.bestCrop.bbox,
+                clipIndex,
+                clipTimeSec,
+                blob: classified.cropBlob,
+                frameBbox: rawBbox,
                 frameWidth: prep.origWidth,
                 frameHeight: prep.origHeight,
                 classId: classified.classId,
@@ -448,12 +456,11 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
           }
         }
       } else if (enabledLines.length === 0 && wholeFrameFallback && !track.countedWholeFrame) {
-        // 2. Whole-frame unique object fallback when no lines are enabled
         const first = trackFirstAnchor.get(track.trackId) || track.currAnchor
         const moved = Math.hypot(track.currAnchor.x - first.x, track.currAnchor.y - first.y)
         if (track.hits >= 4 && (moved > 0.025 || track.hits >= 10)) {
           track.countedWholeFrame = true
-          const classified = await embedAndClassifyTrack(track)
+          const classified = await classifyCrossingOnce(track, bitmap, rawBbox)
           trackKnownClass.set(track.trackId, {
             classId: classified.classId,
             confidence: classified.confidence,
@@ -461,7 +468,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
           })
 
           const evId = `ev_${sessionId}_${Date.now()}_${eventSeq++}`
-          const cropId = classified.bestCrop ? `crop_${evId}` : undefined
+          const cropId = classified.cropBlob ? `crop_${evId}` : undefined
           newEvents.push({
             id: evId,
             sessionId,
@@ -485,19 +492,19 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
             deleted: false,
             source: 'ai',
             cropId,
-            bbox: track.bbox,
+            bbox: rawBbox,
             createdAt: Date.now(),
           })
 
-          if (classified.bestCrop && cropId) {
+          if (classified.cropBlob && cropId) {
             newCrops.push({
               id: cropId,
               sessionId,
               eventId: evId,
-              clipIndex: classified.bestCrop.clipIndex,
-              clipTimeSec: classified.bestCrop.clipTimeSec,
-              blob: classified.bestCrop.cropBlob,
-              frameBbox: classified.bestCrop.bbox,
+              clipIndex,
+              clipTimeSec,
+              blob: classified.cropBlob,
+              frameBbox: rawBbox,
               frameWidth: prep.origWidth,
               frameHeight: prep.origHeight,
               classId: classified.classId,
@@ -508,11 +515,17 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
       }
     }
 
+    // Overlay boxes in current raw frame coordinates so visual overlays align tightly on vehicles
     const overlayBoxes: TrackOverlayBox[] = activeTracks.map((t) => {
       const known = trackKnownClass.get(t.trackId)
       return {
         trackId: t.trackId,
-        bbox: t.bbox,
+        bbox: clampBox({
+          x1: t.bbox.x1 + offset.dx,
+          y1: t.bbox.y1 + offset.dy,
+          x2: t.bbox.x2 + offset.dx,
+          y2: t.bbox.y2 + offset.dy,
+        }),
         yoloClass: t.yoloClass,
         classId: known ? known.classId : defaultHkForCoarse(t.yoloClass),
         confidence: known ? known.confidence : t.yoloScore,
@@ -529,6 +542,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
         clipTimeSec,
         stitchedTimeSec,
         overlayBoxes,
+        cameraOffset: offset,
         newEvents,
         newCrops,
       },
@@ -551,12 +565,14 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
         wholeFrameFallback = msg.payload.wholeFrameFallback
         yoloConfThreshold = msg.payload.yoloConfThreshold
         confidenceThreshold = msg.payload.confidenceThreshold
+        stabilizeCamera = msg.payload.stabilizeCamera
+        coarseOnlyFastMode = msg.payload.coarseOnlyFastMode
         bank = msg.payload.bank
         tracker.reset(msg.payload.startTrackId ?? 1)
-        trackCrops.clear()
+        stabilizer.reset()
+        lastClipIndex = -1
         trackFirstAnchor.clear()
         trackKnownClass.clear()
-        trackLastSampleTime.clear()
         postMsg({ type: 'SESSION_STARTED' })
         break
       case 'UPDATE_CONFIG':
@@ -570,6 +586,12 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
         if (msg.payload.confidenceThreshold !== undefined) {
           confidenceThreshold = msg.payload.confidenceThreshold
         }
+        if (msg.payload.stabilizeCamera !== undefined) {
+          stabilizeCamera = msg.payload.stabilizeCamera
+        }
+        if (msg.payload.coarseOnlyFastMode !== undefined) {
+          coarseOnlyFastMode = msg.payload.coarseOnlyFastMode
+        }
         if (msg.payload.bank) bank = msg.payload.bank
         break
       case 'PROCESS_FRAME':
@@ -578,10 +600,10 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       case 'FLUSH_TRACKS':
       case 'RESET':
         tracker.reset(1)
-        trackCrops.clear()
+        stabilizer.reset()
+        lastClipIndex = -1
         trackFirstAnchor.clear()
         trackKnownClass.clear()
-        trackLastSampleTime.clear()
         postMsg({ type: 'FLUSHED' })
         break
     }

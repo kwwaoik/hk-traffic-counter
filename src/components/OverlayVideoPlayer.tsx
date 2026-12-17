@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { t } from '../i18n/translations'
 import type {
   AppLang,
+  CameraOffsetSample,
   DetectionLine,
   SurveySession,
   TrackOverlayBox,
@@ -24,6 +25,7 @@ interface OverlayVideoPlayerProps {
   isAnalyzing: boolean
   livePreviewCanvasRef: React.RefObject<HTMLCanvasElement | null>
   liveOverlayBoxes: TrackOverlayBox[]
+  liveCameraOffset?: CameraOffsetSample
   trajectories: TrajectoryFrameSample[]
   seekRequest?: ReplaySeekRequest | null
 }
@@ -36,16 +38,20 @@ function drawOverlay(
   boxes: TrackOverlayBox[],
   clockLabel: string,
   lang: AppLang,
+  cameraOffset?: CameraOffsetSample,
 ) {
   ctx.clearRect(0, 0, w, h)
 
-  // Draw enabled virtual detection lines
+  const offX = (cameraOffset?.dx ?? 0) * w
+  const offY = (cameraOffset?.dy ?? 0) * h
+
+  // Draw enabled virtual detection lines shifted by cameraOffset so lines stay locked to the road
   for (const line of lines) {
     if (!line.enabled) continue
-    const x1 = line.p1.x * w
-    const y1 = line.p1.y * h
-    const x2 = line.p2.x * w
-    const y2 = line.p2.y * h
+    const x1 = line.p1.x * w + offX
+    const y1 = line.p1.y * h + offY
+    const x2 = line.p2.x * w + offX
+    const y2 = line.p2.y * h + offY
 
     ctx.strokeStyle = line.color
     ctx.lineWidth = 3
@@ -102,14 +108,20 @@ function drawOverlay(
     ctx.fillText(label, x + 5, ly - 5)
   }
 
-  // Clock HUD
-  if (clockLabel) {
+  // Clock & Stabilization HUD
+  const stabTag = cameraOffset
+    ? ` • ${lang === 'zh-HK' ? '防震' : 'Stab'} ${offX >= 0 ? '+' : ''}${Math.round(offX)},${
+        offY >= 0 ? '+' : ''
+      }${Math.round(offY)}px`
+    : ''
+  const hudText = `${clockLabel}${stabTag}`.trim()
+  if (hudText) {
     ctx.font = '600 12px monospace'
-    const cw = ctx.measureText(clockLabel).width + 16
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.8)'
+    const cw = ctx.measureText(hudText).width + 16
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)'
     ctx.fillRect(10, 10, cw, 22)
     ctx.fillStyle = '#F8FAFC'
-    ctx.fillText(clockLabel, 18, 25)
+    ctx.fillText(hudText, 18, 25)
   }
 }
 
@@ -120,6 +132,7 @@ export function OverlayVideoPlayer({
   isAnalyzing,
   livePreviewCanvasRef,
   liveOverlayBoxes,
+  liveCameraOffset,
   trajectories,
   seekRequest,
 }: OverlayVideoPlayerProps) {
@@ -176,7 +189,7 @@ export function OverlayVideoPlayer({
 
   // Live analysis overlay rendering
   useEffect(() => {
-    if (!isAnalyzing) return
+    if (!isAnalyzing || session.hideLivePreview) return
     const canvas = overlayCanvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -189,8 +202,17 @@ export function OverlayVideoPlayer({
       liveOverlayBoxes,
       'LIVE AI',
       lang,
+      session.stabilizeCamera ?? true ? liveCameraOffset : undefined,
     )
-  }, [isAnalyzing, liveOverlayBoxes, session.lines, lang])
+  }, [
+    isAnalyzing,
+    session.hideLivePreview,
+    session.stabilizeCamera,
+    liveOverlayBoxes,
+    liveCameraOffset,
+    session.lines,
+    lang,
+  ])
 
   // Post-analysis smooth overlay sync via requestAnimationFrame
   useEffect(() => {
@@ -226,6 +248,7 @@ export function OverlayVideoPlayer({
             best ? best.boxes : [],
             clockStr,
             lang,
+            session.stabilizeCamera ?? true ? best?.cameraOffset : undefined,
           )
         }
       }
@@ -284,12 +307,32 @@ export function OverlayVideoPlayer({
 
       <div className="video-stage">
         {isAnalyzing ? (
-          <canvas
-            ref={livePreviewCanvasRef}
-            width={960}
-            height={540}
-            style={{ zIndex: 1 }}
-          />
+          session.hideLivePreview ? (
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'grid',
+                placeItems: 'center',
+                color: '#CBD5E1',
+                padding: 20,
+                textAlign: 'center',
+                fontSize: 13.5,
+                zIndex: 3,
+              }}
+            >
+              {lang === 'zh-HK'
+                ? '已啟用極速背景分析（分析時隱藏即時預覽），請留意上方進度條與即時累計數字。分析完成後可於此處正常播放疊加框框回放。'
+                : 'Ultra-fast background mode active (live preview hidden for maximum CPU speed). Track progress & live counters above.'}
+            </div>
+          ) : (
+            <canvas
+              ref={livePreviewCanvasRef}
+              width={960}
+              height={540}
+              style={{ zIndex: 1 }}
+            />
+          )
         ) : clipUrl ? (
           <video
             ref={replayVideoRef}

@@ -34,20 +34,26 @@ function cosine(a, b) {
 }
 
 async function fetchWikimediaImage(query) {
+  const cachePath = path.join('/tmp', `verify_${query.replace(/[^a-z0-9]/gi, '_')}.jpg`)
+  if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 5000) {
+    return { buffer: fs.readFileSync(cachePath), title: `cached:${query}`, url: cachePath }
+  }
   const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
     query,
   )}&gsrlimit=3&prop=imageinfo&iiprop=url|mime&iiurlwidth=640&format=json`
-  const res = await fetch(apiUrl, { headers: { 'User-Agent': 'HKTrafficVisionVerify/1.0' } })
+  const res = await fetch(apiUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; HKTrafficVerify)' } })
   if (!res.ok) throw new Error(`Wikimedia search failed: ${res.status}`)
   const data = await res.json()
   const pages = Object.values(data?.query?.pages || {})
   for (const p of pages) {
     const info = p.imageinfo?.[0]
     if (info && (info.mime === 'image/jpeg' || info.mime === 'image/png')) {
-      const imgUrl = info.url || info.thumburl
-      const imgRes = await fetch(imgUrl, { headers: { 'User-Agent': 'HKTrafficVisionVerify/1.0' } })
+      const imgUrl = info.thumburl || info.url
+      const imgRes = await fetch(imgUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; HKTrafficVerify)' } })
       if (imgRes.ok) {
-        return { buffer: Buffer.from(await imgRes.arrayBuffer()), title: p.title, url: imgUrl }
+        const buffer = Buffer.from(await imgRes.arrayBuffer())
+        fs.writeFileSync(cachePath, buffer)
+        return { buffer, title: p.title, url: imgUrl }
       }
       console.warn(`Skipped ${imgUrl}: HTTP ${imgRes.status}`)
     }
@@ -78,7 +84,7 @@ function rgbBufferToNchwSiglip(rgbBuf, size = 224) {
 }
 
 async function main() {
-  ort.env.wasm.numThreads = 1
+  ort.env.wasm.numThreads = 4
   ort.env.wasm.wasmPaths = pathToFileURL(ORT_DIR).href + '/'
 
   if (!fs.existsSync(TEXT_EMB_PATH)) {
@@ -92,14 +98,14 @@ async function main() {
   const yoloS = await ort.InferenceSession.create(path.join(MODELS_DIR, 'yolov10s.onnx'), {
     executionProviders: ['wasm'],
   })
-  const siglip = await ort.InferenceSession.create(path.join(MODELS_DIR, 'siglip2_vision.onnx'), {
+  const siglip = await ort.InferenceSession.create(path.join(MODELS_DIR, 'siglip2_p32_vision.onnx'), {
     executionProviders: ['wasm'],
   })
 
   console.log('=== Model Signatures ===')
   console.log('yolov10n:', { inputs: yoloN.inputNames, outputs: yoloN.outputNames })
   console.log('yolov10s:', { inputs: yoloS.inputNames, outputs: yoloS.outputNames })
-  console.log('siglip2_vision:', { inputs: siglip.inputNames, outputs: siglip.outputNames })
+  console.log('siglip2_p32_vision:', { inputs: siglip.inputNames, outputs: siglip.outputNames })
 
   const testQueries = [
     { label: 'HK Red Taxi', query: 'Hong Kong taxi', expect: ['Taxi', 'PC'] },
@@ -127,7 +133,9 @@ async function main() {
       .toBuffer()
 
     const yoloTensor = new ort.Tensor('float32', rgbBufferToNchwYolo(yoloRgb, 640), [1, 3, 640, 640])
+    const tY0 = performance.now()
     const yoloRes = await yoloN.run({ images: yoloTensor })
+    const yMs = performance.now() - tY0
     const outData = yoloRes.output0.data
     const dets = []
     for (let i = 0; i < 300; i++) {
@@ -147,12 +155,11 @@ async function main() {
         })
       }
     }
-    console.log(`YOLOv10n detections (${meta.width}x${meta.height} -> 640x640):`, dets.slice(0, 5))
+    console.log(`YOLOv10n detections (${yMs.toFixed(0)}ms, ${meta.width}x${meta.height} -> 640x640):`, dets.slice(0, 5))
     if (dets.length === 0) {
       throw new Error(`Expected >= 1 traffic detection for ${item.label}, got 0`)
     }
 
-    // Crop top detection back from letterboxed 640x640 RGB or direct original image
     const topDet = dets[0]
     const scale = Math.min(640 / meta.width, 640 / meta.height)
     const padX = (640 - meta.width * scale) / 2
@@ -164,14 +171,17 @@ async function main() {
 
     const cropRgb = await sharp(img.buffer)
       .extract({ left: x1, top: y1, width: Math.max(2, x2 - x1), height: Math.max(2, y2 - y1) })
-      .resize(224, 224, { fit: 'contain', background: { r: 128, g: 128, b: 128 } })
+      .resize(256, 256, { fit: 'contain', background: { r: 128, g: 128, b: 128 } })
       .removeAlpha()
       .raw()
       .toBuffer()
 
-    const siglipTensor = new ort.Tensor('float32', rgbBufferToNchwSiglip(cropRgb, 224), [1, 3, 224, 224])
+    const siglipTensor = new ort.Tensor('float32', rgbBufferToNchwSiglip(cropRgb, 256), [1, 3, 256, 256])
+    const tS0 = performance.now()
     const sigRes = await siglip.run({ pixel_values: siglipTensor })
+    const sMs = performance.now() - tS0
     const emb = l2Normalize(sigRes.pooler_output.data)
+    console.log(`SigLIP2-p32 embedding (${sMs.toFixed(0)}ms): dim=${emb.length}`)
     if (emb.length !== 768) {
       throw new Error(`Expected 768-dim embedding, got ${emb.length}`)
     }

@@ -5,7 +5,7 @@ import {
   saveLocalModel,
 } from './db'
 
-export const MODEL_CACHE_NAME = 'hk-traffic-models-v1'
+export const MODEL_CACHE_NAME = 'hk-traffic-models-v2'
 
 export const REQUIRED_MODELS = [
   {
@@ -23,10 +23,10 @@ export const REQUIRED_MODELS = [
     requiredByDefault: false,
   },
   {
-    file: 'siglip2_vision.onnx',
-    labelZh: 'SigLIP 2 香港車種向量特徵模型',
-    labelEn: 'SigLIP 2 Vision Embedding Encoder',
-    approxMb: 63.3,
+    file: 'siglip2_p32_vision.onnx',
+    labelZh: 'SigLIP 2-p32 高速香港車種特徵模型',
+    labelEn: 'SigLIP 2-p32 Fast Vision Encoder',
+    approxMb: 95.9,
     requiredByDefault: true,
   },
 ] as const
@@ -179,7 +179,7 @@ export function inferModelTargetName(filename: string): string | null {
   const low = filename.toLowerCase()
   if (low.includes('yolov10s') || low === 'model_s.onnx') return 'yolov10s.onnx'
   if (low.includes('yolov10n') || low === 'model.onnx' || low.includes('yolo')) return 'yolov10n.onnx'
-  if (low.includes('siglip') || low.includes('vision')) return 'siglip2_vision.onnx'
+  if (low.includes('siglip') || low.includes('vision')) return 'siglip2_p32_vision.onnx'
   return null
 }
 
@@ -187,7 +187,7 @@ export async function importLocalModelFile(file: File, explicitTargetName?: stri
   const targetName = explicitTargetName || inferModelTargetName(file.name)
   if (!targetName) {
     throw new Error(
-      `未能自動辨識模型檔案名稱「${file.name}」，請確保檔名包含 yolov10n / yolov10s / siglip2_vision。`,
+      `未能自動辨識模型檔案名稱「${file.name}」，請確保檔名包含 yolov10n / yolov10s / siglip2_p32_vision。`,
     )
   }
   const buffer = await file.arrayBuffer()
