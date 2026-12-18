@@ -3,6 +3,7 @@ import ExcelJS from 'exceljs'
 import { ByteTracker, applyClassAgnosticNms } from '../src/ai/bytetrack.ts'
 import {
   classifyWithHybridEngine,
+  cosineSimilarity,
   l2Normalize,
   reclassifyUnreviewedEvents,
 } from '../src/ai/classifier.ts'
@@ -75,8 +76,8 @@ async function main() {
   const plbSeed = l2Normalize(
     textEmbeddingsJson.classes.PLB.embeddings[0].map((v, idx) => v * 0.4 + Math.sin(idx) * 0.6),
   )
-  const plbTwin1 = l2Normalize(plbSeed.map((v, idx) => v + (idx % 2 === 0 ? 0.01 : -0.01)))
-  const plbTwin2 = l2Normalize(plbSeed.map((v, idx) => v + (idx % 3 === 0 ? 0.015 : -0.01)))
+  const plbTwin1 = l2Normalize(plbSeed.map((v, idx) => v + (idx % 2 === 0 ? 0.005 : -0.005)))
+  const plbTwin2 = l2Normalize(plbSeed.map((v, idx) => v + (idx % 3 === 0 ? 0.007 : -0.005)))
 
   const unreviewedEvents: CountEvent[] = [
     {
@@ -131,7 +132,7 @@ async function main() {
     },
   ]
 
-  const clusters = clusterUnreviewedEvents(unreviewedEvents, 0.8)
+  const clusters = clusterUnreviewedEvents(unreviewedEvents)
   assert.equal(clusters.length, 1)
   assert.equal(clusters[0].events.length, 2)
   assert.ok(selectMedoidEventIds(clusters[0].events, 2).length === 2)
@@ -149,6 +150,7 @@ async function main() {
   const rescore = reclassifyUnreviewedEvents(unreviewedEvents.slice(1), bank, 0.62)
   assert.equal(rescore.updatedEvents[0].classId, 'PLB')
   assert.equal(rescore.updatedEvents[0].needsReview, false)
+  assert.equal(rescore.updatedEvents[0].bankAssisted, true)
   assert.equal(rescore.newlyConfirmedCount, 1)
 
   const direct = classifyWithHybridEngine({
@@ -404,6 +406,137 @@ async function main() {
     confidenceThreshold: 0.62,
   })
   assert.equal(taxiAsBus.classId, 'Taxi', `Expected Taxi even with yolo=bus, got ${taxiAsBus.classId}`)
+  console.log('   OK!')
+
+  console.log('9. Testing single-class PC bank does NOT hijack trucks or unrelated anisotropic vehicles...')
+  const textBasis: number[][] = []
+  for (const info of Object.values(textEmbeddingsJson.classes)) {
+    for (const emb of info.embeddings) {
+      const v = [...emb]
+      for (const b of textBasis) {
+        const dot = cosineSimilarity(v, b)
+        for (let i = 0; i < v.length; i++) v[i] -= dot * b[i]
+      }
+      let normSq = 0
+      for (let i = 0; i < v.length; i++) normSq += v[i] * v[i]
+      if (normSq > 1e-6) textBasis.push(l2Normalize(v))
+    }
+  }
+  const makeOrthogonalBasis = (dim: number, count: number): number[][] => {
+    const basis: number[][] = []
+    for (let k = 0; k < count; k++) {
+      const vec = new Array<number>(dim)
+      for (let i = 0; i < dim; i++) {
+        vec[i] = Math.cos((i + 1) * (k + 1) * 0.173)
+      }
+      for (const b of textBasis) {
+        const dot = cosineSimilarity(vec, b)
+        for (let i = 0; i < dim; i++) vec[i] -= dot * b[i]
+      }
+      for (const b of basis) {
+        const dot = cosineSimilarity(vec, b)
+        for (let i = 0; i < dim; i++) vec[i] -= dot * b[i]
+      }
+      basis.push(l2Normalize(vec))
+    }
+    return basis
+  }
+  const [cone, o0, o1, o2, o3, o4, o5] = makeOrthogonalBasis(768, 7)
+  const makeConeVec = (ortho: number[], extra?: number[], extraScale = 0) =>
+    l2Normalize(cone.map((c, i) => c * 0.922 + ortho[i] * 0.387 + (extra ? extra[i] * extraScale : 0)))
+
+  const taxiProbe9 = l2Normalize(textEmbeddingsJson.classes.Taxi.embeddings[0])
+  const dbProbe9 = l2Normalize(textEmbeddingsJson.classes.DB.embeddings[0])
+  const pcCarVec = makeConeVec(o0)
+  const greenTruckVec = makeConeVec(o1)
+  const redTaxiVec = makeConeVec(o2, taxiProbe9, 0.01)
+  const doubleDeckerVec = makeConeVec(o3, dbProbe9, 0.01)
+  assert.ok(Math.abs(cosineSimilarity(pcCarVec, greenTruckVec) - 0.85) < 0.01)
+
+  const makeTestEvent = (
+    id: string,
+    yoloClass: 'car' | 'truck' | 'bus',
+    classId: 'PC' | 'MGV' | 'Taxi' | 'DB' | 'LGV',
+    emb: number[],
+  ): CountEvent => ({
+    id,
+    sessionId: 's_aniso',
+    clipIndex: 0,
+    clipTimeSec: 15,
+    stitchedTimeSec: 15,
+    realTimestampMs: 1700000015000,
+    lineId: 'whole_frame',
+    lineName: 'Whole Frame',
+    direction: 'WHOLE',
+    directionLabel: '全畫面',
+    trackId: Number(id.replace(/\D/g, '')) || 1,
+    classId,
+    yoloClass,
+    yoloConfidence: 0.82,
+    confidence: 0.42,
+    margin: 0.04,
+    embedding: emb,
+    needsReview: true,
+    reviewed: false,
+    deleted: false,
+    source: 'ai',
+    bbox: { x1: 0.25, y1: 0.35, x2: 0.45, y2: 0.6 },
+    createdAt: Date.now(),
+  })
+
+  const singlePcBank: FingerprintExemplar[] = [
+    { id: 'ex_pc_1', classId: 'PC', embedding: pcCarVec, yoloClass: 'car', createdAt: Date.now() },
+  ]
+  const unrelatedEvents = [
+    makeTestEvent('t9_truck_1', 'truck', 'MGV', greenTruckVec),
+    makeTestEvent('t9_taxi_2', 'car', 'Taxi', redTaxiVec),
+    makeTestEvent('t9_bus_3', 'bus', 'DB', doubleDeckerVec),
+  ]
+  const afterPcConfirm = reclassifyUnreviewedEvents(unrelatedEvents, singlePcBank, 0.62)
+  for (const ev of afterPcConfirm.updatedEvents) {
+    assert.notEqual(ev.classId, 'PC', `${ev.id} (${ev.yoloClass}) must NOT be hijacked to PC by 1-class bank`)
+    assert.equal(ev.needsReview, true, `${ev.id} must remain in review queue instead of disappearing`)
+  }
+
+  // Adversarial high visual similarity (~0.935) to a PC exemplar must still NOT hijack a YOLO truck
+  const truckNearPc = l2Normalize(pcCarVec.map((v, i) => v + o4[i] * 0.38))
+  assert.ok(cosineSimilarity(truckNearPc, pcCarVec) >= 0.93)
+  const truckCheck = classifyWithHybridEngine({
+    embedding: truckNearPc,
+    yoloClass: 'truck',
+    yoloConfidence: 0.78,
+    bbox: { x1: 0.25, y1: 0.35, x2: 0.45, y2: 0.6 },
+    bank: singlePcBank,
+    confidenceThreshold: 0.62,
+  })
+  assert.notEqual(truckCheck.classId, 'PC', 'YOLO truck must not be hijacked by PC exemplar even at 0.93 sim')
+  assert.equal(truckCheck.bankAssisted, false)
+  console.log('   OK!')
+
+  console.log('10. Testing anisotropic clustering groups true twins without merging cross-class road cars...')
+  const pcTwinVec = makeConeVec(o0, o5, 0.08)
+  assert.ok(cosineSimilarity(pcCarVec, pcTwinVec) >= 0.95)
+  const anisoPool: CountEvent[] = [
+    makeTestEvent('c10_1', 'car', 'PC', pcCarVec),
+    makeTestEvent('c10_2', 'car', 'PC', pcTwinVec),
+    makeTestEvent('c10_3', 'truck', 'MGV', greenTruckVec),
+    makeTestEvent('c10_4', 'car', 'Taxi', redTaxiVec),
+    makeTestEvent('c10_5', 'bus', 'DB', doubleDeckerVec),
+    makeTestEvent('c10_6', 'bus', 'LGV', makeConeVec(o4)),
+  ]
+  const anisoClusters = clusterUnreviewedEvents(anisoPool)
+  assert.equal(anisoClusters.length, 5, `Expected 5 clusters (1 twin pair + 4 singletons), got ${anisoClusters.length}`)
+  assert.equal(anisoClusters[0].events.length, 2)
+  assert.deepEqual(
+    anisoClusters[0].events.map((e) => e.id).sort(),
+    ['c10_1', 'c10_2'],
+  )
+  console.log('   OK!')
+
+  console.log('11. Testing bank reset restores bank-assisted events to zero-shot state...')
+  const resetRescore = reclassifyUnreviewedEvents(rescore.updatedEvents, [], 0.62, true)
+  assert.equal(resetRescore.updatedEvents[0].needsReview, true)
+  assert.equal(resetRescore.updatedEvents[0].bankAssisted, false)
   console.log('   OK!')
 
   console.log('\n[test-core] ALL CORE TESTS PASSED!')

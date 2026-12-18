@@ -99,6 +99,8 @@ export interface CountEvent {
   /** 768-dim L2-normalized SigLIP embedding (stored as number[] for IDB portability) */
   embedding?: number[]
   needsReview: boolean
+  /** True when the current AI classification was assisted by Fingerprint Bank exemplars */
+  bankAssisted?: boolean
   reviewed: boolean
   deleted: boolean
   source: 'ai' | 'reviewed' | 'manual'

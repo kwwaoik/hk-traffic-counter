@@ -13,6 +13,7 @@ interface ClusterReviewPanelProps {
   crops: LocalCropRecord[]
   onBatchConfirm: (eventIds: string[], classId: HkClassId) => void
   onJumpToEvent: (ev: CountEvent) => void
+  onOpenQaTable?: () => void
 }
 
 export function ClusterReviewPanel({
@@ -21,8 +22,9 @@ export function ClusterReviewPanel({
   cropUrlMap,
   onBatchConfirm,
   onJumpToEvent,
+  onOpenQaTable,
 }: ClusterReviewPanelProps) {
-  const clusters = useMemo(() => clusterUnreviewedEvents(events, 0.8), [events])
+  const clusters = useMemo(() => clusterUnreviewedEvents(events), [events])
   const [deselectedIds, setDeselectedIds] = useState<Set<string>>(new Set())
 
   const toggleItem = (id: string) => {
@@ -35,15 +37,26 @@ export function ClusterReviewPanel({
   }
 
   if (clusters.length === 0) {
+    const activeCount = events.filter((e) => !e.deleted).length
     return (
       <div className="surface-card" style={{ textAlign: 'center', padding: 36 }}>
         <CheckCircle2 size={34} color="var(--emerald-ok)" style={{ marginBottom: 8 }} />
         <h3 style={{ fontSize: 15, marginBottom: 4 }}>{t(lang, 'clusterEmpty')}</h3>
-        <p className="card-subtitle">
+        <p className="card-subtitle" style={{ marginBottom: onOpenQaTable ? 14 : 0 }}>
           {lang === 'zh-HK'
-            ? '你仍可切換至「抽查與誤差修正」隨時抽查高信心度項目或手動補漏數。'
-            : 'You can still switch to QA Inspection anytime to spot-check high-confidence events or add missed counts.'}
+            ? `已確認及自動確認的車輛（目前共 ${activeCount} 筆）均保存在「抽查與誤差修正」，可隨時抽查、修改車種或修正指紋庫。`
+            : `All confirmed and auto-confirmed targets (${activeCount} active events) are saved in QA Inspection, where you can review or edit any class anytime.`}
         </p>
+        {onOpenQaTable && (
+          <button
+            id="btn-cluster-open-qa"
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={onOpenQaTable}
+          >
+            {lang === 'zh-HK' ? `前往「抽查與誤差修正」檢視全部車輛 (${activeCount})` : `Open QA Inspection Table (${activeCount})`}
+          </button>
+        )}
       </div>
     )
   }
@@ -128,7 +141,7 @@ export function ClusterReviewPanel({
                     )}
                     <div className="thumb-caption">
                       <span className="mono">
-                        {formatTimeHm(ev.realTimestampMs)} • {Math.round(ev.confidence * 100)}%
+                        {formatTimeHm(ev.realTimestampMs)} • {ev.yoloClass} • {Math.round(ev.confidence * 100)}%
                       </span>
                       <button
                         type="button"
@@ -192,7 +205,10 @@ export function ClusterReviewPanel({
                         ? { borderLeft: `3px solid ${c.color}` }
                         : undefined
                     }
-                    onClick={() => onBatchConfirm(selectedIds, c.id)}
+                    onClick={() => {
+                      setDeselectedIds(new Set())
+                      onBatchConfirm(selectedIds, c.id)
+                    }}
                   >
                     {lang === 'zh-HK' ? `${c.shortZh} (${c.code})` : c.code}
                   </button>

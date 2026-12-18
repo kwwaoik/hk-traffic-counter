@@ -16,6 +16,7 @@ export interface ClassificationResult {
   confidence: number
   margin: number
   needsReview: boolean
+  bankAssisted: boolean
   topCandidates: Array<{ classId: HkClassId; prob: number }>
 }
 
@@ -80,6 +81,19 @@ export function getCandidateClasses(yoloClass: YoloCoarseClass): HkClassId[] {
   return ['PC', 'Taxi', 'PLB', 'LGV', 'MGV', 'HGV', 'SB', 'DB']
 }
 
+function bankYoloPenalty(yoloClass: YoloCoarseClass, exClass: HkClassId): number {
+  if (yoloClass === 'truck') {
+    if (exClass === 'PC' || exClass === 'Taxi') return 0.12
+    if (exClass === 'DB' || exClass === 'SB' || exClass === 'PLB') return 0.04
+  } else if (yoloClass === 'car') {
+    if (exClass === 'DB' || exClass === 'HGV') return 0.06
+    if (exClass === 'SB' || exClass === 'MGV') return 0.03
+  } else if (yoloClass === 'bus') {
+    if (exClass === 'PC') return 0.04
+  }
+  return 0
+}
+
 export function classifyWithHybridEngine(params: {
   embedding?: number[]
   yoloClass: YoloCoarseClass
@@ -110,6 +124,7 @@ export function classifyWithHybridEngine(params: {
       confidence: Number(conf.toFixed(4)),
       margin: yoloClass === 'person' ? 0.8 : 0.04,
       needsReview: yoloClass === 'person' ? conf < confidenceThreshold : true,
+      bankAssisted: false,
       topCandidates: [{ classId: fallbackClass, prob: conf }],
     }
   }
@@ -118,7 +133,7 @@ export function classifyWithHybridEngine(params: {
   const normEmb = l2Normalize(embedding)
 
   // 1. Zero-shot SigLIP2 text prompt similarity + calibrated asymmetric YOLO priors
-  const zeroLogits = {} as Record<HkClassId, number>
+  const combinedLogits = {} as Record<HkClassId, number>
   for (const cid of candidates) {
     const promptVecs = TEXT_EMB.classes[cid]?.embeddings || []
     const sims: number[] = promptVecs.map((pv) => cosineSimilarity(normEmb, pv))
@@ -130,58 +145,53 @@ export function classifyWithHybridEngine(params: {
       if (cid === 'DB' || cid === 'SB' || cid === 'HGV') prior = -0.02
       else if (cid === 'MGV') prior = -0.012
     } else if (yoloClass === 'truck') {
-      if (cid === 'MGV' || cid === 'HGV') prior = 0.008
-      else if (cid === 'PC' || cid === 'Taxi' || cid === 'DB') prior = -0.01
+      if (cid === 'MGV' || cid === 'HGV') prior = 0.012
+      else if (cid === 'LGV') prior = 0.006
+      else if (cid === 'PC' || cid === 'Taxi') prior = -0.028
+      else if (cid === 'DB' || cid === 'SB' || cid === 'PLB') prior = -0.014
     }
 
     // Scale raw SigLIP2 cosine delta into sharp softmax logits
-    zeroLogits[cid] = (rawSim + prior) * 85
+    combinedLogits[cid] = (rawSim + prior) * 85
   }
-  const pZero = softmaxScores(zeroLogits, candidates)
 
-  // 2. k-NN Fingerprint Bank matching
+  // 2. Open-world additive k-NN Fingerprint Bank evidence (never normalizes solely over bank classes)
+  const BANK_SIM_FLOOR = 0.90
+  const BANK_LOGIT_SCALE = 75
+  const MAX_BANK_BONUS = 6.5
+
   const candidateSet = new Set(candidates)
-  const scoredExemplars = bank
-    .filter((ex) => candidateSet.has(ex.classId) && ex.embedding.length === normEmb.length)
-    .map((ex) => ({
-      ex,
-      sim: cosineSimilarity(normEmb, ex.embedding),
-    }))
-    .sort((a, b) => b.sim - a.sim)
+  const perClassSims = new Map<HkClassId, number[]>()
 
-  const topK = scoredExemplars.slice(0, 5)
-  const topBankSim = topK[0]?.sim ?? 0
-
-  let finalProbs: Record<HkClassId, number>
-  if (topK.length > 0 && topBankSim >= 0.56) {
-    const bankWeights = {} as Record<HkClassId, number>
-    for (const cid of candidates) bankWeights[cid] = 1e-4
-
-    for (const item of topK) {
-      if (item.sim < 0.52) continue
-      const w = Math.exp(18 * (item.sim - topBankSim)) * item.sim
-      bankWeights[item.ex.classId] += w
-    }
-    let bankSum = 0
-    for (const cid of candidates) bankSum += bankWeights[cid]
-    const pBank = {} as Record<HkClassId, number>
-    for (const cid of candidates) pBank[cid] = bankWeights[cid] / (bankSum || 1)
-
-    // Smoothly increase trust in Fingerprint Bank as matching samples accumulate
-    const matchingNeighbors = topK.filter((x) => x.sim >= 0.72).length
-    const simStrength = Math.max(0, Math.min(1, (topBankSim - 0.56) / 0.28))
-    const alpha = Math.min(0.92, (0.35 + (matchingNeighbors / 5) * 0.57) * simStrength)
-
-    finalProbs = {} as Record<HkClassId, number>
-    let total = 0
-    for (const cid of candidates) {
-      finalProbs[cid] = (1 - alpha) * pZero[cid] + alpha * pBank[cid]
-      total += finalProbs[cid]
-    }
-    for (const cid of candidates) finalProbs[cid] /= total || 1
-  } else {
-    finalProbs = pZero
+  for (const ex of bank) {
+    if (!candidateSet.has(ex.classId) || ex.embedding.length !== normEmb.length) continue
+    const rawSim = cosineSimilarity(normEmb, ex.embedding)
+    const effSim = rawSim - bankYoloPenalty(yoloClass, ex.classId)
+    if (effSim <= BANK_SIM_FLOOR) continue
+    const arr = perClassSims.get(ex.classId) || []
+    arr.push(effSim)
+    perClassSims.set(ex.classId, arr)
   }
+
+  const classBestList: Array<{ cid: HkClassId; bestSim: number }> = []
+  for (const [cid, sims] of perClassSims.entries()) {
+    sims.sort((a, b) => b - a)
+    const s1 = sims[0]
+    const s2 = sims[1] ?? BANK_SIM_FLOOR
+    const bonus = Math.min(
+      MAX_BANK_BONUS,
+      (s1 - BANK_SIM_FLOOR + 0.35 * Math.max(0, s2 - BANK_SIM_FLOOR)) * BANK_LOGIT_SCALE,
+    )
+    combinedLogits[cid] += bonus
+    classBestList.push({ cid, bestSim: s1 })
+  }
+  classBestList.sort((a, b) => b.bestSim - a.bestSim)
+
+  const bestBankClass = classBestList[0]?.cid ?? null
+  const bestBankSim = classBestList[0]?.bestSim ?? 0
+  const secondClassBankSim = classBestList[1]?.bestSim ?? 0
+
+  const finalProbs = softmaxScores(combinedLogits, candidates)
 
   const ranked = candidates
     .map((cid) => ({ classId: cid, prob: finalProbs[cid] }))
@@ -192,11 +202,16 @@ export function classifyWithHybridEngine(params: {
   const confidence = top1 ? top1.prob : 0
   const margin = top1 && top2 ? top1.prob - top2.prob : confidence
 
-  // Also ensure direct strong k-NN hit (>= 0.86) can boost confidence cleanly
-  const boostedConf =
-    topBankSim >= 0.86 && topK[0]?.ex.classId === top1.classId
-      ? Math.max(confidence, Math.min(0.98, topBankSim))
-      : confidence
+  const bankAssisted = bestBankClass === top1.classId && bestBankSim > BANK_SIM_FLOOR
+  const cleanTwinHit =
+    bankAssisted &&
+    bestBankSim >= 0.935 &&
+    bestBankSim - secondClassBankSim >= 0.025 &&
+    margin >= 0.12
+
+  const boostedConf = cleanTwinHit
+    ? Math.max(confidence, Math.min(0.96, 0.72 + ((bestBankSim - 0.935) / 0.055) * 0.24))
+    : confidence
 
   const needsReview = boostedConf < confidenceThreshold || margin < 0.08
 
@@ -205,6 +220,7 @@ export function classifyWithHybridEngine(params: {
     confidence: Number(boostedConf.toFixed(4)),
     margin: Number(margin.toFixed(4)),
     needsReview,
+    bankAssisted,
     topCandidates: ranked.slice(0, 3),
   }
 }
@@ -213,6 +229,7 @@ export function reclassifyUnreviewedEvents(
   events: CountEvent[],
   bank: FingerprintExemplar[],
   confidenceThreshold: number,
+  includeAllUnreviewedAi = false,
 ): { updatedEvents: CountEvent[]; changedCount: number; newlyConfirmedCount: number } {
   let changedCount = 0
   let newlyConfirmedCount = 0
@@ -220,10 +237,10 @@ export function reclassifyUnreviewedEvents(
     if (
       ev.deleted ||
       ev.reviewed ||
-      !ev.needsReview ||
       ev.source !== 'ai' ||
       !ev.embedding ||
-      ev.embedding.length === 0
+      ev.embedding.length === 0 ||
+      (!includeAllUnreviewedAi && !ev.needsReview && !ev.bankAssisted)
     ) {
       return ev
     }
@@ -239,7 +256,8 @@ export function reclassifyUnreviewedEvents(
     if (
       res.classId !== ev.classId ||
       Math.abs(res.confidence - ev.confidence) > 0.005 ||
-      res.needsReview !== prevNeed
+      res.needsReview !== prevNeed ||
+      res.bankAssisted !== Boolean(ev.bankAssisted)
     ) {
       changedCount++
       if (prevNeed && !res.needsReview) newlyConfirmedCount++
@@ -249,6 +267,7 @@ export function reclassifyUnreviewedEvents(
         confidence: res.confidence,
         margin: res.margin,
         needsReview: res.needsReview,
+        bankAssisted: res.bankAssisted,
       }
     }
     return ev

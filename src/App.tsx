@@ -45,7 +45,6 @@ import type {
 } from './types/survey'
 import { DEFAULT_PCU_FACTORS, HK_CLASS_MAP, type HkClassId } from './types/taxonomy'
 import {
-  CURRENT_BANK_ENCODER,
   fetchDefaultTeamBank,
   mergeFingerprintBanks,
   parseBankJson,
@@ -158,14 +157,15 @@ export function App() {
       }
 
       let storedBank = await listBankExemplars()
+      const LOCAL_BANK_SCHEMA_VERSION = 'siglip2-base-patch32-256-v31'
       try {
         const storedEnc = localStorage.getItem('hk_traffic_bank_encoder')
-        if (storedEnc !== CURRENT_BANK_ENCODER) {
+        if (storedEnc !== LOCAL_BANK_SCHEMA_VERSION) {
           if (storedBank.length > 0) {
             await clearBankExemplars()
             storedBank = []
           }
-          localStorage.setItem('hk_traffic_bank_encoder', CURRENT_BANK_ENCODER)
+          localStorage.setItem('hk_traffic_bank_encoder', LOCAL_BANK_SCHEMA_VERSION)
         }
       } catch {
         // Ignore storage restrictions
@@ -415,10 +415,13 @@ export function App() {
     }
     setEvents(rescore.updatedEvents)
 
+    const remainingPending = rescore.updatedEvents.filter(
+      (e) => !e.deleted && !e.reviewed && e.needsReview,
+    ).length
     const msg =
       lang === 'zh-HK'
-        ? `已將 ${mergeRes.added.length} 個「${labelDesc}」指紋特徵寫入指紋庫；即時重算其餘待覆核車輛：更新 ${rescore.changedCount} 架、自動升級確認 ${rescore.newlyConfirmedCount} 架！`
-        : `Learned ${mergeRes.added.length} "${labelDesc}" exemplars; re-scored remaining items (${rescore.changedCount} updated, ${rescore.newlyConfirmedCount} auto-confirmed).`
+        ? `已將 ${mergeRes.added.length} 個「${labelDesc}」指紋特徵寫入指紋庫；即時重算其餘待覆核車輛：更新 ${rescore.changedCount} 架、自動確認相似目標 ${rescore.newlyConfirmedCount} 架（已移至「抽查與誤差修正」，尚餘 ${remainingPending} 架待覆核）。`
+        : `Learned ${mergeRes.added.length} "${labelDesc}" exemplars; re-scored remaining items (${rescore.changedCount} updated, ${rescore.newlyConfirmedCount} auto-confirmed to QA table, ${remainingPending} remaining).`
     setLastRescoreBanner(msg)
   }
 
@@ -593,6 +596,22 @@ export function App() {
   const handleResetBank = async () => {
     await clearBankExemplars()
     setBank([])
+    const rescore = reclassifyUnreviewedEvents(
+      events,
+      [],
+      activeSession.confidenceThreshold,
+      true,
+    )
+    const modified = rescore.updatedEvents.filter((ev, idx) => ev !== events[idx])
+    if (modified.length > 0) {
+      await putEvents(modified)
+    }
+    setEvents(rescore.updatedEvents)
+    setLastRescoreBanner(
+      lang === 'zh-HK'
+        ? `已重設指紋庫，並將 ${rescore.changedCount} 筆未手動覆核的 AI 車輛還原為 Zero-shot 初始判斷。`
+        : `Reset fingerprint bank and restored ${rescore.changedCount} unreviewed AI events to zero-shot predictions.`,
+    )
   }
 
   const handleExportYoloZip = async () => {

@@ -222,12 +222,11 @@ async function handleInitModels(payload: InitModelsPayload) {
       type: 'MODEL_PROGRESS',
       payload: { model: siglipFile, loaded: 1, total: 1, stage: 'initializing' },
     })
-    const created = await createSessionWithFallback(buffer, activeBackend === 'webgpu')
+    // Keep dynamically quantized INT8 SigLIP2 on multi-thread WASM: ORT Web's WebGPU EP
+    // lacks native INT8 matmul kernels and can silently collapse vision embeddings on some GPUs.
+    const created = await createSessionWithFallback(buffer, false)
     siglipSession = created.session
-    if (created.backend === 'wasm') {
-      activeBackend = 'wasm'
-      activeWasmThreads = created.threads
-    }
+    activeWasmThreads = created.threads
   }
 
   postMsg({
@@ -283,6 +282,7 @@ async function classifyCrossingOnce(
   confidence: number
   margin: number
   needsReview: boolean
+  bankAssisted: boolean
   embedding?: number[]
   cropBlob?: Blob
 }> {
@@ -446,6 +446,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
               margin: classified.margin,
               embedding: classified.embedding,
               needsReview: classified.needsReview,
+              bankAssisted: classified.bankAssisted,
               reviewed: false,
               deleted: false,
               source: 'ai',
@@ -504,6 +505,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
             margin: classified.margin,
             embedding: classified.embedding,
             needsReview: classified.needsReview,
+            bankAssisted: classified.bankAssisted,
             reviewed: false,
             deleted: false,
             source: 'ai',

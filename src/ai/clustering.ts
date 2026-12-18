@@ -1,5 +1,5 @@
 import type { CountEvent, VisualCluster } from '../types/survey'
-import { cosineSimilarity } from './classifier'
+import { cosineSimilarity, l2Normalize } from './classifier'
 
 /**
  * Group unreviewed events by embedding cosine similarity so the user can confirm
@@ -7,7 +7,7 @@ import { cosineSimilarity } from './classifier'
  */
 export function clusterUnreviewedEvents(
   events: CountEvent[],
-  similarityThreshold = 0.82,
+  similarityThreshold = 0.915,
   maxClusterSize = 24,
 ): VisualCluster[] {
   const candidates = events.filter(
@@ -15,6 +15,42 @@ export function clusterUnreviewedEvents(
   )
 
   if (candidates.length === 0) return []
+
+  // Adaptive session-mean centering across all non-deleted vehicle events to suppress
+  // SigLIP2 camera/asphalt cone anisotropy without breaking small or isotropic test sets.
+  const bgPool = events.filter(
+    (e) => !e.deleted && e.yoloClass !== 'person' && e.embedding && e.embedding.length > 0,
+  )
+  let centeredMap: Map<string, number[]> | null = null
+  if (bgPool.length >= 6) {
+    const dim = bgPool[0].embedding!.length
+    const mean = new Float64Array(dim)
+    let validBgCount = 0
+    for (const ev of bgPool) {
+      if (ev.embedding!.length !== dim) continue
+      for (let i = 0; i < dim; i++) mean[i] += ev.embedding![i]
+      validBgCount++
+    }
+    if (validBgCount >= 6) {
+      for (let i = 0; i < dim; i++) mean[i] /= validBgCount
+      const meanNorm = l2Normalize(mean)
+      let alignSum = 0
+      for (const ev of bgPool) {
+        if (ev.embedding!.length !== dim) continue
+        alignSum += cosineSimilarity(ev.embedding!, meanNorm)
+      }
+      const avgAlign = alignSum / validBgCount
+      if (avgAlign >= 0.65) {
+        centeredMap = new Map()
+        for (const ev of candidates) {
+          if (ev.yoloClass === 'person' || ev.embedding!.length !== dim) continue
+          const c = new Float64Array(dim)
+          for (let i = 0; i < dim; i++) c[i] = ev.embedding![i] - mean[i]
+          centeredMap.set(ev.id, l2Normalize(c))
+        }
+      }
+    }
+  }
 
   // Sort deterministically by confidence desc so best prototypes seed clusters
   const sorted = [...candidates].sort((a, b) => b.confidence - a.confidence)
@@ -25,6 +61,7 @@ export function clusterUnreviewedEvents(
     if (assigned.has(seed.id) || !seed.embedding) continue
     assigned.add(seed.id)
     const members: CountEvent[] = [seed]
+    const seedCen = centeredMap?.get(seed.id)
 
     // Find all unassigned compatible events close to the seed
     for (const other of sorted) {
@@ -32,12 +69,23 @@ export function clusterUnreviewedEvents(
       if (assigned.has(other.id) || !other.embedding) continue
       if (seed.yoloClass === 'person' && other.yoloClass !== 'person') continue
       if (seed.yoloClass !== 'person' && other.yoloClass === 'person') continue
+      if (
+        (seed.yoloClass === 'truck' && other.yoloClass === 'car') ||
+        (seed.yoloClass === 'car' && other.yoloClass === 'truck')
+      ) {
+        continue
+      }
 
       const sim = cosineSimilarity(seed.embedding, other.embedding)
-      if (sim >= similarityThreshold) {
-        assigned.add(other.id)
-        members.push(other)
+      if (sim < similarityThreshold) continue
+
+      if (seedCen && centeredMap?.has(other.id)) {
+        const cenSim = cosineSimilarity(seedCen, centeredMap.get(other.id)!)
+        if (cenSim < 0.30) continue
       }
+
+      assigned.add(other.id)
+      members.push(other)
     }
 
     const avgConf =

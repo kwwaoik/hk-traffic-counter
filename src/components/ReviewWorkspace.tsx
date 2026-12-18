@@ -142,6 +142,7 @@ export function ReviewWorkspace({
           crops={crops}
           onBatchConfirm={onBatchConfirm}
           onJumpToEvent={onJumpToEvent}
+          onOpenQaTable={() => setSubTab('qa')}
         />
       )}
 
