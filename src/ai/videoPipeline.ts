@@ -76,13 +76,30 @@ function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
   })
 }
 
-function seekVideo(video: HTMLVideoElement, targetSec: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const clamped = Math.max(0, Math.min(targetSec, Math.max(0, video.duration - 0.02)))
-    if (Math.abs(video.currentTime - clamped) < 0.005 && video.readyState >= 2) {
+function waitForVideoData(video: HTMLVideoElement): Promise<void> {
+  if (video.readyState >= 2) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('loadeddata', done)
+      video.removeEventListener('canplay', done)
+      video.removeEventListener('error', done)
       resolve()
-      return
     }
+    const timer = window.setTimeout(done, 4000)
+    video.addEventListener('loadeddata', done)
+    video.addEventListener('canplay', done)
+    video.addEventListener('error', done)
+  })
+}
+
+async function seekVideo(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  const clamped = Math.max(0, Math.min(targetSec, Math.max(0, video.duration - 0.02)))
+  if (Math.abs(video.currentTime - clamped) < 0.005) {
+    await waitForVideoData(video)
+    return
+  }
+  await new Promise<void>((resolve, reject) => {
     const onSeeked = () => {
       cleanup()
       resolve()
@@ -104,6 +121,7 @@ function seekVideo(video: HTMLVideoElement, targetSec: number): Promise<void> {
     video.addEventListener('error', onErr)
     video.currentTime = clamped
   })
+  await waitForVideoData(video)
 }
 
 async function captureResizedBitmap(video: HTMLVideoElement): Promise<ImageBitmap> {
@@ -396,15 +414,16 @@ export class VideoAnalysisRunner {
     clipFiles: Map<string, File>
     bank: FingerprintExemplar[]
     resumeFromCheckpoint?: boolean
-    previewCanvas?: HTMLCanvasElement | null
+    getPreviewCanvas?: () => HTMLCanvasElement | null
     callbacks: PipelineCallbacks
   }): Promise<SurveySession> {
-    const { session, clipFiles, bank, resumeFromCheckpoint, previewCanvas, callbacks } = params
+    const { session, clipFiles, bank, resumeFromCheckpoint, getPreviewCanvas, callbacks } = params
     this.paused = false
     this.stopped = false
 
     await this.requestWakeLock()
 
+    let hiddenHost: HTMLDivElement | null = null
     try {
       const worker = this.ensureWorker(callbacks)
       await this.initModels(session, bank, callbacks)
@@ -430,7 +449,7 @@ export class VideoAnalysisRunner {
 
       const totalDurationSec = session.clips.reduce((acc, c) => acc + c.durationSec, 0)
       const stepSec = 1 / session.sampleFps
-      const seqPlaybackRate = stepSec >= 0.25 ? 4 : stepSec >= 0.15 ? 3 : 1.5
+      const seqPlaybackRate = stepSec >= 0.25 ? 2.0 : 1.5
       const startedWallMs = performance.now()
       let framesThisRun = 0
       let lastCheckpointSec = -1
@@ -445,10 +464,16 @@ export class VideoAnalysisRunner {
       }
       await saveSession(currentSession)
 
+      hiddenHost = document.createElement('div')
+      hiddenHost.style.cssText =
+        'position:fixed;left:-4px;top:-4px;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;'
       const hiddenVideo = document.createElement('video')
       hiddenVideo.muted = true
       hiddenVideo.playsInline = true
       hiddenVideo.preload = 'auto'
+      hiddenVideo.style.cssText = 'width:2px;height:2px;'
+      hiddenHost.appendChild(hiddenVideo)
+      document.body.appendChild(hiddenHost)
 
       for (let clipIdx = startClipIdx; clipIdx < currentSession.clips.length; clipIdx++) {
         if (this.stopped) break
@@ -511,6 +536,9 @@ export class VideoAnalysisRunner {
                 break
               } else if (seqRes === 'fallback') {
                 useSequential = false
+              } else if (seqRes.timeSec > t + stepSec * 1.25) {
+                seqRes.bitmap.close()
+                useSequential = false
               } else {
                 frameTimeSec = seqRes.timeSec
                 bitmap = seqRes.bitmap
@@ -524,7 +552,8 @@ export class VideoAnalysisRunner {
             }
             framesInClip++
 
-            if (!hidePreview && previewCanvas) {
+            const previewCanvas = !hidePreview ? getPreviewCanvas?.() : null
+            if (previewCanvas) {
               const pctx = previewCanvas.getContext('2d')
               if (pctx) {
                 const pw = bitmap.width || 960
@@ -639,6 +668,7 @@ export class VideoAnalysisRunner {
       callbacks.onComplete?.(currentSession)
       return currentSession
     } finally {
+      hiddenHost?.remove()
       await this.releaseWakeLock()
     }
   }

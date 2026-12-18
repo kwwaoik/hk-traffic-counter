@@ -13,7 +13,13 @@ import type {
   YoloModelVariant,
 } from '../types/survey'
 import { COCO_TRAFFIC_ID_MAP, type HkClassId, type YoloCoarseClass } from '../types/taxonomy'
-import { ByteTracker, type ActiveTrack, type RawDetection } from './bytetrack'
+import {
+  ByteTracker,
+  applyClassAgnosticNms,
+  iou,
+  type ActiveTrack,
+  type RawDetection,
+} from './bytetrack'
 import { classifyWithHybridEngine, l2Normalize } from './classifier'
 import { checkLineCrossing, lineMatchesYoloClass } from './geometry'
 import { extractCropThumbnailOnly, letterboxCropSiglip, letterboxYolo } from './preprocess'
@@ -75,7 +81,7 @@ let stabilizeCamera = true
 let coarseOnlyFastMode = false
 let bank: FingerprintExemplar[] = []
 
-const tracker = new ByteTracker({ highThresh: 0.36, lowThresh: 0.16, maxLostFrames: 18 })
+const tracker = new ByteTracker({ highThresh: 0.28, lowThresh: 0.15, maxLostFrames: 8 })
 const stabilizer = new CameraStabilizer()
 const trackFirstAnchor = new Map<number, { x: number; y: number }>()
 const trackKnownClass = new Map<
@@ -265,7 +271,7 @@ function decodeYoloDetections(
       score,
     })
   }
-  return dets
+  return applyClassAgnosticNms(dets)
 }
 
 async function classifyCrossingOnce(
@@ -343,7 +349,7 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
       prep.padY,
       prep.origWidth,
       prep.origHeight,
-      Math.min(0.18, yoloConfThreshold),
+      Math.min(0.15, yoloConfThreshold),
     )
 
     // Estimate background camera shake (dx, dy) masking out moving YOLO boxes
@@ -399,6 +405,16 @@ async function handleProcessFrame(payload: ProcessFramePayload) {
 
           const dir = checkLineCrossing(track.prevAnchor, track.currAnchor, line)
           if (dir) {
+            const alreadyCountedOverlap = activeTracks.some(
+              (other) =>
+                other.trackId !== track.trackId &&
+                other.countedLines.has(line.id) &&
+                iou(other.bbox, track.bbox) >= 0.45,
+            )
+            if (alreadyCountedOverlap) {
+              track.countedLines.add(line.id)
+              continue
+            }
             track.countedLines.add(line.id)
             const classified = await classifyCrossingOnce(track, bitmap, rawBbox)
             trackKnownClass.set(track.trackId, {

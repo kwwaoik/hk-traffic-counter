@@ -32,7 +32,7 @@ export interface ActiveTrack {
   bestFrames: TrackBestFrame[]
 }
 
-function iou(a: BBoxNormalized, b: BBoxNormalized): number {
+export function iou(a: BBoxNormalized, b: BBoxNormalized): number {
   const ix1 = Math.max(a.x1, b.x1)
   const iy1 = Math.max(a.y1, b.y1)
   const ix2 = Math.min(a.x2, b.x2)
@@ -46,8 +46,52 @@ function iou(a: BBoxNormalized, b: BBoxNormalized): number {
   return inter / (areaA + areaB - inter)
 }
 
+function coarseGroup(c: YoloCoarseClass): 'person' | 'twoWheel' | 'vehicle' {
+  if (c === 'person') return 'person'
+  if (c === 'bicycle' || c === 'motorcycle') return 'twoWheel'
+  return 'vehicle'
+}
+
+function containmentRatio(a: BBoxNormalized, b: BBoxNormalized): number {
+  const ix1 = Math.max(a.x1, b.x1)
+  const iy1 = Math.max(a.y1, b.y1)
+  const ix2 = Math.min(a.x2, b.x2)
+  const iy2 = Math.min(a.y2, b.y2)
+  const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1)
+  if (inter <= 0) return 0
+  const areaA = Math.max(1e-6, (a.x2 - a.x1) * (a.y2 - a.y1))
+  const areaB = Math.max(1e-6, (b.x2 - b.x1) * (b.y2 - b.y1))
+  return inter / Math.min(areaA, areaB)
+}
+
+export function applyClassAgnosticNms(
+  detections: RawDetection[],
+  iouThresh = 0.45,
+  vehicleContainmentThresh = 0.78,
+): RawDetection[] {
+  const sorted = [...detections].sort((a, b) => b.score - a.score)
+  const kept: RawDetection[] = []
+  for (const d of sorted) {
+    const g = coarseGroup(d.yoloClass)
+    let dup = false
+    for (const k of kept) {
+      if (coarseGroup(k.yoloClass) !== g) continue
+      if (iou(k.bbox, d.bbox) >= iouThresh) {
+        dup = true
+        break
+      }
+      if (g === 'vehicle' && containmentRatio(k.bbox, d.bbox) >= vehicleContainmentThresh) {
+        dup = true
+        break
+      }
+    }
+    if (!dup) kept.push(d)
+  }
+  return kept
+}
+
 function predictBBox(t: ActiveTrack): BBoxNormalized {
-  const stepScale = Math.min(3, 1 + t.lostFrames * 0.4)
+  const stepScale = Math.min(2.0, 1 + t.lostFrames * 0.3)
   const dx = t.vx * stepScale
   const dy = t.vy * stepScale
   return {
@@ -74,15 +118,19 @@ function matchGreedy(
 ): { matched: Array<[number, number]>; unmatchedTracks: number[]; unmatchedDets: number[] } {
   const pairs: Array<{ ti: number; di: number; score: number }> = []
   for (let ti = 0; ti < tracks.length; ti++) {
-    const pred = predictBBox(tracks[ti])
+    const tr = tracks[ti]
+    const pred = predictBBox(tr)
     const predW = Math.max(0.01, pred.x2 - pred.x1)
     const predH = Math.max(0.01, pred.y2 - pred.y1)
     const predCx = (pred.x1 + pred.x2) * 0.5
     const predCy = (pred.y1 + pred.y2) * 0.5
     const predArea = predW * predH
+    const trackCx = (tr.bbox.x1 + tr.bbox.x2) * 0.5
+    const trackCy = (tr.bbox.y1 + tr.bbox.y2) * 0.5
+    const spd = Math.hypot(tr.vx, tr.vy)
 
     for (let di = 0; di < dets.length; di++) {
-      if (!classesCompatible(tracks[ti].yoloClass, dets[di].yoloClass)) continue
+      if (!classesCompatible(tr.yoloClass, dets[di].yoloClass)) continue
       const detBox = dets[di].bbox
       const scoreIou = iou(pred, detBox)
       if (scoreIou >= minIou) {
@@ -90,20 +138,33 @@ function matchGreedy(
         continue
       }
 
-      // Distance + size-consistency fallback for fast objects at 5-8 FPS
+      // Perspective-scaled distance + size & directional consistency fallback
       const detW = Math.max(0.01, detBox.x2 - detBox.x1)
       const detH = Math.max(0.01, detBox.y2 - detBox.y1)
       const detCx = (detBox.x1 + detBox.x2) * 0.5
       const detCy = (detBox.y1 + detBox.y2) * 0.5
       const detArea = detW * detH
       const sizeRatio = Math.min(predArea / detArea, detArea / predArea)
-      if (sizeRatio < 0.35) continue
+      if (sizeRatio < 0.42) continue
 
       const dist = Math.hypot(detCx - predCx, detCy - predCy)
-      const maxJump = Math.max(0.08, 1.6 * Math.max(predW, predH)) * (1 + tracks[ti].lostFrames * 0.25)
-      if (dist <= maxJump) {
-        pairs.push({ ti, di, score: (1 - dist / maxJump) * 0.9 })
+      const maxJump = Math.min(
+        0.12,
+        Math.max(0.025, 1.2 * Math.max(predW, predH)) * (1 + Math.min(2, tr.lostFrames) * 0.15),
+      )
+      if (dist > maxJump) continue
+
+      if (tr.hits >= 3 && spd > 0.006) {
+        const mvx = detCx - trackCx
+        const mvy = detCy - trackCy
+        const mvLen = Math.hypot(mvx, mvy)
+        if (mvLen > 0.01) {
+          const cosAng = (tr.vx * mvx + tr.vy * mvy) / (spd * mvLen)
+          if (cosAng < 0.2) continue
+        }
       }
+
+      pairs.push({ ti, di, score: (1 - dist / maxJump) * 0.9 })
     }
   }
   pairs.sort((a, b) => b.score - a.score)
@@ -145,9 +206,9 @@ export class ByteTracker {
   private readonly maxLostFrames: number
 
   constructor(options?: { highThresh?: number; lowThresh?: number; maxLostFrames?: number }) {
-    this.highThresh = options?.highThresh ?? 0.38
-    this.lowThresh = options?.lowThresh ?? 0.16
-    this.maxLostFrames = options?.maxLostFrames ?? 18
+    this.highThresh = options?.highThresh ?? 0.28
+    this.lowThresh = options?.lowThresh ?? 0.15
+    this.maxLostFrames = options?.maxLostFrames ?? 8
   }
 
   reset(startTrackId = 1): void {
@@ -217,7 +278,12 @@ export class ByteTracker {
     const kept: ActiveTrack[] = []
     const removedTracks: ActiveTrack[] = []
     for (const t of this.tracks) {
-      if (t.lostFrames <= this.maxLostFrames) {
+      const nearEdge =
+        t.bbox.x1 < 0.03 || t.bbox.x2 > 0.97 || t.bbox.y1 < 0.04 || t.bbox.y2 > 0.96
+      const bw = t.bbox.x2 - t.bbox.x1
+      const bh = t.bbox.y2 - t.bbox.y1
+      const vanishedFar = t.countedLines.size > 0 && t.lostFrames >= 2 && bw < 0.038 && bh < 0.075
+      if (t.lostFrames <= this.maxLostFrames && !(nearEdge && t.lostFrames >= 3) && !vanishedFar) {
         kept.push(t)
       } else {
         removedTracks.push(t)

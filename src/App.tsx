@@ -44,7 +44,13 @@ import type {
   VideoClipMeta,
 } from './types/survey'
 import { DEFAULT_PCU_FACTORS, HK_CLASS_MAP, type HkClassId } from './types/taxonomy'
-import { fetchDefaultTeamBank, mergeFingerprintBanks, parseBankJson, serializeBankJson } from './utils/bankIO'
+import {
+  CURRENT_BANK_ENCODER,
+  fetchDefaultTeamBank,
+  mergeFingerprintBanks,
+  parseBankJson,
+  serializeBankJson,
+} from './utils/bankIO'
 import { createDemoSurveySession } from './utils/demoData'
 import { exportYoloDatasetZip } from './utils/yoloExport'
 
@@ -152,6 +158,18 @@ export function App() {
       }
 
       let storedBank = await listBankExemplars()
+      try {
+        const storedEnc = localStorage.getItem('hk_traffic_bank_encoder')
+        if (storedEnc !== CURRENT_BANK_ENCODER) {
+          if (storedBank.length > 0) {
+            await clearBankExemplars()
+            storedBank = []
+          }
+          localStorage.setItem('hk_traffic_bank_encoder', CURRENT_BANK_ENCODER)
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
       if (storedBank.length === 0) {
         const def = await fetchDefaultTeamBank()
         if (def && def.exemplars.length > 0) {
@@ -337,7 +355,7 @@ export function App() {
         clipFiles,
         bank,
         resumeFromCheckpoint,
-        previewCanvas: livePreviewCanvasRef.current,
+        getPreviewCanvas: () => livePreviewCanvasRef.current,
         callbacks: {
           onModelProgress: (p) => setModelProgress(p),
           onModelsReady: (info) => {

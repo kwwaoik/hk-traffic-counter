@@ -1,6 +1,6 @@
 import textEmbeddingsJson from '../data/hkTextEmbeddings.json'
 import type { BBoxNormalized, CountEvent, FingerprintExemplar } from '../types/survey'
-import { HK_CLASSES, HK_CLASS_MAP, type HkClassId, type YoloCoarseClass } from '../types/taxonomy'
+import { HK_CLASSES, type HkClassId, type YoloCoarseClass } from '../types/taxonomy'
 
 interface TextEmbeddingsData {
   modelId: string
@@ -88,7 +88,7 @@ export function classifyWithHybridEngine(params: {
   bank: FingerprintExemplar[]
   confidenceThreshold: number
 }): ClassificationResult {
-  const { embedding, yoloClass, yoloConfidence, bbox, bank, confidenceThreshold } = params
+  const { embedding, yoloClass, yoloConfidence, bank, confidenceThreshold } = params
 
   // Fast path for Pedestrians when no embedding or YOLO person
   if (yoloClass === 'person' || !embedding || embedding.length === 0) {
@@ -116,35 +116,26 @@ export function classifyWithHybridEngine(params: {
 
   const candidates = getCandidateClasses(yoloClass)
   const normEmb = l2Normalize(embedding)
-  const bw = Math.max(1e-4, bbox.x2 - bbox.x1)
-  const bh = Math.max(1e-4, bbox.y2 - bbox.y1)
-  const aspect = bh / bw
 
-  // 1. Zero-shot SigLIP2 text prompt similarity + YOLO coarse + aspect priors
+  // 1. Zero-shot SigLIP2 text prompt similarity + calibrated asymmetric YOLO priors
   const zeroLogits = {} as Record<HkClassId, number>
   for (const cid of candidates) {
-    const meta = HK_CLASS_MAP[cid]
     const promptVecs = TEXT_EMB.classes[cid]?.embeddings || []
-    let sims: number[] = promptVecs.map((pv) => cosineSimilarity(normEmb, pv))
+    const sims: number[] = promptVecs.map((pv) => cosineSimilarity(normEmb, pv))
     sims.sort((a, b) => b - a)
-    const rawSim = sims.length >= 2 ? (sims[0] * 0.65 + sims[1] * 0.35) : (sims[0] ?? 0)
+    const rawSim = sims.length >= 2 ? sims[0] * 0.85 + sims[1] * 0.15 : (sims[0] ?? 0)
 
     let prior = 0
-    if (meta.primaryYolo.includes(yoloClass)) {
-      prior += 0.018
-    } else if (meta.compatibleYolo.includes(yoloClass)) {
-      prior += 0.004
-    } else {
-      prior -= 0.04
-    }
-
-    const [minA, maxA] = meta.typicalAspectRange
-    if (aspect >= minA && aspect <= maxA) {
-      prior += 0.006
+    if (yoloClass === 'car') {
+      if (cid === 'DB' || cid === 'SB' || cid === 'HGV') prior = -0.02
+      else if (cid === 'MGV') prior = -0.012
+    } else if (yoloClass === 'truck') {
+      if (cid === 'MGV' || cid === 'HGV') prior = 0.008
+      else if (cid === 'PC' || cid === 'Taxi' || cid === 'DB') prior = -0.01
     }
 
     // Scale raw SigLIP2 cosine delta into sharp softmax logits
-    zeroLogits[cid] = (rawSim + prior) * 35
+    zeroLogits[cid] = (rawSim + prior) * 85
   }
   const pZero = softmaxScores(zeroLogits, candidates)
 
@@ -207,7 +198,7 @@ export function classifyWithHybridEngine(params: {
       ? Math.max(confidence, Math.min(0.98, topBankSim))
       : confidence
 
-  const needsReview = boostedConf < confidenceThreshold || margin < 0.05
+  const needsReview = boostedConf < confidenceThreshold || margin < 0.08
 
   return {
     classId: top1.classId,

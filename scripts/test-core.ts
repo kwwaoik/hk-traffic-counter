@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
-import { ByteTracker } from '../src/ai/bytetrack.ts'
+import { ByteTracker, applyClassAgnosticNms } from '../src/ai/bytetrack.ts'
 import {
   classifyWithHybridEngine,
   l2Normalize,
@@ -343,6 +343,68 @@ async function main() {
   }
   assert.equal(falseCrossings, 0, 'Parked car near line must have 0 false crossings under shake')
   console.log(`   OK! Shake recovered: (${recoveredPxX.toFixed(2)}px, ${recoveredPxY.toFixed(2)}px), false crossings: 0`)
+
+  console.log('6. Testing class-agnostic NMS on overlapping YOLO dual detections...')
+  const nmsKept = applyClassAgnosticNms([
+    { bbox: { x1: 0.35, y1: 0.4, x2: 0.45, y2: 0.56 }, yoloClass: 'bus', score: 0.61 },
+    { bbox: { x1: 0.352, y1: 0.402, x2: 0.448, y2: 0.558 }, yoloClass: 'car', score: 0.60 },
+    { bbox: { x1: 0.72, y1: 0.45, x2: 0.75, y2: 0.55 }, yoloClass: 'person', score: 0.75 },
+  ])
+  assert.equal(nmsKept.length, 2, 'Overlapping car+bus on same vehicle must collapse to 1 detection')
+  assert.equal(nmsKept[0].yoloClass, 'person')
+  assert.equal(nmsKept[1].yoloClass, 'bus')
+  console.log('   OK!')
+
+  console.log('7. Testing perspective-scaled ByteTracker prevents opposite-lane track hijacking...')
+  const roadLine: DetectionLine = {
+    id: 'road_l',
+    name: 'Road',
+    p1: { x: 0.25, y: 0.62 },
+    p2: { x: 0.78, y: 0.62 },
+    dirABLabel: 'Southbound',
+    dirBALabel: 'Northbound',
+    filter: 'vehicles',
+    color: '#1D4ED8',
+    enabled: true,
+  }
+  const laneTracker = new ByteTracker({ highThresh: 0.28, lowThresh: 0.15, maxLostFrames: 8 })
+  const laneEvents: Array<{ trackId: number; dir: string }> = []
+  const nbYs = [0.66, 0.60, 0.53, 0.45, 0.37, 0.29]
+  const sbYs = [0.29, 0.36, 0.44, 0.53, 0.61, 0.70]
+  const simFrames = [
+    ...nbYs.map((y2) => [{ bbox: { x1: 0.455, y1: y2 - 0.06, x2: 0.485, y2 }, yoloClass: 'car' as const, score: 0.75 }]),
+    [],
+    ...sbYs.map((y2) => [{ bbox: { x1: 0.525, y1: y2 - 0.065, x2: 0.555, y2 }, yoloClass: 'bus' as const, score: 0.85 }]),
+  ]
+  for (const frameDets of simFrames) {
+    const { activeTracks } = laneTracker.update(frameDets)
+    for (const tr of activeTracks) {
+      if (tr.hits < 2 || tr.countedLines.has(roadLine.id)) continue
+      const dir = checkLineCrossing(tr.prevAnchor, tr.currAnchor, roadLine)
+      if (dir) {
+        tr.countedLines.add(roadLine.id)
+        laneEvents.push({ trackId: tr.trackId, dir })
+      }
+    }
+  }
+  assert.equal(laneEvents.length, 2, `Expected 2 crossings (BA then AB), got ${JSON.stringify(laneEvents)}`)
+  assert.equal(laneEvents[0].dir, 'BA')
+  assert.equal(laneEvents[1].dir, 'AB')
+  assert.notEqual(laneEvents[0].trackId, laneEvents[1].trackId, 'Oncoming SB vehicle must spawn fresh trackId')
+  console.log('   OK!')
+
+  console.log('8. Testing bus-tagged HK Red Taxi is not killed by heavy prior penalty...')
+  const taxiProbe = l2Normalize(textEmbeddingsJson.classes.Taxi.embeddings[0])
+  const taxiAsBus = classifyWithHybridEngine({
+    embedding: taxiProbe,
+    yoloClass: 'bus',
+    yoloConfidence: 0.75,
+    bbox: { x1: 0.38, y1: 0.5, x2: 0.48, y2: 0.65 },
+    bank: [],
+    confidenceThreshold: 0.62,
+  })
+  assert.equal(taxiAsBus.classId, 'Taxi', `Expected Taxi even with yolo=bus, got ${taxiAsBus.classId}`)
+  console.log('   OK!')
 
   console.log('\n[test-core] ALL CORE TESTS PASSED!')
 }

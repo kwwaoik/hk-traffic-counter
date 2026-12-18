@@ -344,7 +344,7 @@ export function LineCanvasEditor({
             preload="metadata"
             onLoadedData={() => {
               if (videoRef.current && videoRef.current.duration > 1) {
-                videoRef.current.currentTime = 0.5
+                videoRef.current.currentTime = 0.05
               }
             }}
           />
